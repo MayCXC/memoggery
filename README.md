@@ -10,11 +10,10 @@ On a fixed episode $`E`$, a harness trial is a map from **contravariant resource
 H : \mathrm{In}(H) \;\longrightarrow\; \mathrm{score}(H) \in [0, 1]
 ```
 
-with capability input $`\mathrm{In}(H) = (M(H),\, W_{\mathrm{eff}}(H),\, C_{\mathrm{off}}(H))`$:
+Capability inputs are $`\mathrm{In}(H) = (M(H),\, W_{\mathrm{eff}}(H))`$:
 
-- $`M(H)`$: wire-enforced model mask (`model_mask`), ordered by $`\subseteq`$.
+- $`M(H)`$: model mask (set of models accessible to or called by $`H`$), ordered by $`\subseteq`$.
 - $`W_{\mathrm{eff}}(H)`$: active context ceiling ($`W = 0 \mapsto +\infty`$), ordered by $`\le`$.
-- $`C_{\mathrm{off}}(H)`$: declared off-wire compute, ordered as the flat pointed poset ($`\varnothing \le c`$).
 
 Function subtyping orders trials contravariantly on inputs and covariantly on score:
 
@@ -37,16 +36,16 @@ X \prec Y \;\iff\; X \preceq Y \;\land\; Y \npreceq X
 
 The same strict order $`\prec`$ gives:
 
-- **Work-inclusive dominance (`strict_pareto_dominates`)**: replacing $`\mathrm{In}(H)`$ with $`(\mathrm{In}(H),\, \bigoplus_m v_m(H))`$.
+- **Resource-inclusive dominance (`strict_pareto_dominates`)**: replacing $`\mathrm{In}(H)`$ with $`(M(H),\, W_{\mathrm{eff}}(H),\, \bigoplus_m v_m(H),\, \mathrm{host}(H))`$, where $`\mathrm{host}(H) = (C_{\mathrm{compute}},\, B_{\mathrm{mem}})`$ records local compute time and memory/store footprint.
 - **Lattice frontier (`memog frontier`)**: maximal trials under $`\prec`$ on the same episode.
-- **Unconfounded `memory_lift`**: $`\mathrm{score}(X) - \mathrm{score}(\mathrm{stateless})`$ whenever $`\mathrm{In}(X) \le \mathrm{In}(\mathrm{stateless})`$.
+- **Memory lift (`memory_lift`)**: $`\mathrm{score}(X) - \mathrm{score}(\mathrm{stateless})`$ whenever $`\mathrm{In}(X) \le \mathrm{In}(\mathrm{stateless})`$.
 
 ## Wire Metering
 
 All OpenAI, Anthropic, and Gemini inference calls (JSON and SSE streaming) route through `WireMeteringProxy`:
 
-- Calls to models outside `model_mask` return HTTP `403 model_not_in_mask`.
 - Generative calls exceeding ceiling $`W`$ return HTTP `400 context_length_exceeded`.
+- Every wire-observed model is recorded into $`M(H)`$ and metered independently.
 - Prefix reuse $`P_i = \max_{j < i,\, m_j = m_i} \mathrm{LCP}(x_j, x_i)`$ is tracked in an isolated prefix trie per generative model $`m`$ (embedding calls record $`P_i = 0`$).
 
 ```math
@@ -82,5 +81,5 @@ memog run --harness pkg.mod:make_harness --harness-opt key=value --upstream http
 memog compare --candidate trial_b.json --baseline trial_a.json [--stateless stateless.json]
 memog frontier trial_a.json trial_b.json trial_c.json
 memog decay sweep_d0.json sweep_d1.json sweep_d2.json sweep_d4.json
-memog proxy --upstream https://api.example.com --window 8192 --allow-model MODEL
+memog proxy --upstream https://api.example.com --window 8192
 ```

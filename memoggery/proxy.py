@@ -1,11 +1,8 @@
-"""Local HTTP wire-metering, model-mask enforcement, and active context ceiling proxy.
+"""Local HTTP wire-metering and active context ceiling proxy.
 
-Routes OpenAI, Anthropic, and Gemini inference traffic (JSON and SSE streaming), enforces:
-  1. Model access mask ``allowed_models`` (HTTP ``403 model_not_in_mask`` if a call names any
-     model outside the harness's mask).
-  2. Active context ceiling ``W`` on all generative LLM calls (HTTP ``400 context_length_exceeded``).
-  3. Isolated per-model prefix tries (``PartitionedPrefixTracker``) so distinct models never share
-     or break each other's prefix-reuse state, with zero prefix reuse credited to embeddings.
+Routes OpenAI, Anthropic, and Gemini inference traffic (JSON and SSE streaming), enforces
+active context ceiling ``W`` on generative calls (HTTP ``400 context_length_exceeded``),
+and tracks isolated per-model prefix reuse (with zero prefix reuse on embedding calls).
 """
 
 from __future__ import annotations
@@ -16,7 +13,7 @@ import socketserver
 import threading
 import urllib.error
 import urllib.request
-from typing import Any, Callable, Iterable, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional
 
 from .causal_work import PartitionedPrefixTracker, aggregate_causal_work, canonical_tokenize
 from .types import CallRecord, CausalWork
@@ -209,7 +206,7 @@ class _ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 
 class WireMeteringProxy:
-    """Local HTTP proxy enforcing ``allowed_models`` and ceiling ``W``, metering per-model work."""
+    """Local HTTP proxy enforcing active context ceiling ``W`` and metering per-model wire work."""
 
     def __init__(
         self,
@@ -217,7 +214,6 @@ class WireMeteringProxy:
         window_ceiling_tokens: int = 0,
         upstream_url: Optional[str] = None,
         local_handler: Optional[LocalUpstreamHandler] = None,
-        allowed_models: Optional[Iterable[str]] = None,
         timeout_seconds: float = 180.0,
     ) -> None:
         if not upstream_url and local_handler is None:
@@ -225,9 +221,6 @@ class WireMeteringProxy:
         self.window_ceiling_tokens = max(0, int(window_ceiling_tokens))
         self.upstream_url = (upstream_url or "").rstrip("/")
         self.local_handler = local_handler
-        self.allowed_models: Optional[frozenset[str]] = (
-            frozenset(allowed_models) if allowed_models is not None else None
-        )
         self.timeout_seconds = float(timeout_seconds)
 
         self._lock = threading.Lock()
@@ -278,11 +271,10 @@ class WireMeteringProxy:
                     self._send_json(200, body)
                     return
                 if clean.endswith("/models") and proxy.window_ceiling_tokens > 0:
-                    model_ids = sorted(proxy.allowed_models) if proxy.allowed_models else ["memoggery-proxy"]
                     body = json.dumps(
                         {
                             "object": "list",
-                            "data": [{"id": mid, "context_length": proxy.window_ceiling_tokens} for mid in model_ids],
+                            "data": [{"id": "memoggery-proxy", "context_length": proxy.window_ceiling_tokens}],
                         }
                     ).encode("utf-8")
                     self._send_json(200, body)
@@ -357,36 +349,6 @@ class WireMeteringProxy:
         lane = self._detect_lane(path)
         model_id = str(payload.get("model") or "")
 
-        # Enforce model access mask on every inference request.
-        if self.allowed_models is not None and model_id not in self.allowed_models:
-            with self._lock:
-                self._calls.append(
-                    CallRecord(
-                        call_idx=len(self._calls),
-                        session_idx=self._session_idx,
-                        turn_idx=self._turn_idx,
-                        model_id=model_id,
-                        lane=lane,
-                        input_tokens=in_len,
-                        tree_lcp_tokens=0,
-                        linear_lcp_tokens=0,
-                        output_tokens=0,
-                        mask_rejected=True,
-                        provider_usage={},
-                    )
-                )
-            err = {
-                "error": {
-                    "type": "permission_error",
-                    "code": "model_not_in_mask",
-                    "message": (
-                        f"Model {model_id!r} is outside allowed model_mask={sorted(self.allowed_models)!r}."
-                    ),
-                }
-            }
-            return 403, "application/json", json.dumps(err).encode("utf-8")
-
-        # Enforce active context ceiling W on all generative calls.
         if self.window_ceiling_tokens > 0 and lane != "embed" and in_len > self.window_ceiling_tokens:
             with self._lock:
                 self._calls.append(
@@ -446,7 +408,6 @@ class WireMeteringProxy:
                     linear_lcp_tokens=linear_lcp,
                     output_tokens=out_len,
                     overflow_rejected=False,
-                    mask_rejected=False,
                     provider_usage=provider_usage,
                 )
             )

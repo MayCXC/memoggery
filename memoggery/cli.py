@@ -16,7 +16,7 @@ from .causal_work import effective_window
 from .harness import Harness, StatelessControlHarness
 from .proxy import WireMeteringProxy
 from .runner import compare_harnesses, estimate_decay_surface, lattice_frontier, run_trial
-from .types import CallRecord, CausalWork, CheckpointOutcome, ModelWork, TrialResult
+from .types import CallRecord, CausalWork, CheckpointOutcome, HostResources, ModelWork, TrialResult
 from .workload import build_ledger_repo_chain
 
 
@@ -34,6 +34,7 @@ def trial_from_dict(data: dict[str, Any]) -> TrialResult:
         by_model[str(k)] = ModelWork(**mv)
     raw_work["by_model"] = by_model
     raw_mask = data.get("model_mask") or ()
+    raw_host = data.get("host") or {}
     return TrialResult(
         harness_id=str(data["harness_id"]),
         model_mask=tuple(sorted(str(m) for m in raw_mask)),
@@ -44,7 +45,7 @@ def trial_from_dict(data: dict[str, Any]) -> TrialResult:
         calls=tuple(CallRecord(**c) for c in data.get("calls", ())),
         work=CausalWork(**raw_work),
         responses=tuple(data.get("responses", ())),
-        off_wire_compute=dict(data.get("off_wire_compute") or {}),
+        host=HostResources(**raw_host) if raw_host else HostResources(),
     )
 
 
@@ -144,8 +145,11 @@ def format_comparison_text(
     if cmp.stateless_score is not None:
         lift_str = f"  memory_lift={cmp.memory_lift:+.4f}" if cmp.memory_lift is not None else "  memory_lift=uncomparable"
         lines.append(f"  {'stateless':<18} score={cmp.stateless_score:.4f}{lift_str}")
-    if cmp.off_wire_unaccounted:
-        lines.append("  off-wire compute declared")
+    if candidate.host.is_nonzero() or baseline.host.is_nonzero():
+        lines.append(
+            f"  host resources: X=(compute={candidate.host.compute_seconds:.2f}s, mem={candidate.host.memory_bytes}B) "
+            f"vs Y=(compute={baseline.host.compute_seconds:.2f}s, mem={baseline.host.memory_bytes}B)"
+        )
 
     lines.append("  wire work by model (X vs Y):")
     for m, ratios in cmp.by_model_ratios.items():
@@ -177,7 +181,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
         extra_models=args.extra_model or (),
         options=opts,
     )
-    result = run_trial(harness=harness, workload=workload, upstream_url=args.upstream)
+    host = HostResources(
+        compute_seconds=float(args.host_compute_seconds),
+        memory_bytes=int(args.host_memory_bytes),
+    )
+    result = run_trial(harness=harness, workload=workload, upstream_url=args.upstream, host=host)
     payload = json.dumps(trial_to_dict(result), indent=2) + "\n"
     if args.out:
         out_path = Path(args.out)
@@ -191,11 +199,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
 
 def _cmd_proxy(args: argparse.Namespace) -> int:
-    allowed = set(args.allow_model) if args.allow_model else None
     proxy = WireMeteringProxy(
         window_ceiling_tokens=args.window,
         upstream_url=args.upstream,
-        allowed_models=allowed,
     )
     proxy.start()
     print(f"memog proxy listening at {proxy.base_url} -> {args.upstream} (W={_fmt_w(args.window)})", flush=True)
@@ -270,8 +276,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp_run.add_argument("--model", required=True, help="Primary model ID")
     sp_run.add_argument("--extra-model", action="append", default=[], help="Additional model ID in model_mask")
     sp_run.add_argument("--workload", default="ledger_chain", help="Workload name (default: ledger_chain)")
-    sp_run.add_argument("--window", type=int, default=8192, help="Enforced active context ceiling W (0 = unbounded)")
+    sp_run.add_argument("--window", type=int, default=8192, help="Active context ceiling W (0 = unbounded)")
     sp_run.add_argument("--distractors", type=int, default=1, help="Intermediate reset sessions")
+    sp_run.add_argument("--host-compute-seconds", type=float, default=0.0, help="Local host compute time in seconds")
+    sp_run.add_argument("--host-memory-bytes", type=int, default=0, help="Local host memory/store footprint in bytes")
     sp_run.add_argument("--out", default=None, help="Output path for trial JSON")
     sp_run.set_defaults(func=_cmd_run)
 
@@ -290,10 +298,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp_dec.add_argument("--tolerance", type=float, default=0.05, help="Loss tolerance for (s*, tau*) capacity")
     sp_dec.set_defaults(func=_cmd_decay)
 
-    sp_proxy = sub.add_parser("proxy", help="Run local wire-metering, model-mask, and window-ceiling proxy")
+    sp_proxy = sub.add_parser("proxy", help="Run local wire-metering and window-ceiling proxy")
     sp_proxy.add_argument("--upstream", required=True, help="Upstream inference API base URL")
-    sp_proxy.add_argument("--window", type=int, default=8192, help="Enforced active context ceiling W (0 = unbounded)")
-    sp_proxy.add_argument("--allow-model", action="append", default=[], help="Model ID permitted in model mask")
+    sp_proxy.add_argument("--window", type=int, default=8192, help="Active context ceiling W (0 = unbounded)")
     sp_proxy.add_argument("--out", default=None, help="Optional JSON path for CausalWork summary on exit")
     sp_proxy.set_defaults(func=_cmd_proxy)
 

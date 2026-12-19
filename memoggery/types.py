@@ -60,12 +60,7 @@ class CallRecord:
     linear_lcp_tokens: int
     output_tokens: int
     overflow_rejected: bool = False
-    mask_rejected: bool = False
     provider_usage: Mapping[str, Any] = field(default_factory=dict)
-
-    @property
-    def rejected(self) -> bool:
-        return self.overflow_rejected or self.mask_rejected
 
     @property
     def tree_churn_tokens(self) -> int:
@@ -89,7 +84,6 @@ class ModelWork:
     l_max: int
     quad_attn_work: int
     overflow_rejections: int
-    mask_rejections: int
     prefix_reuse_ratio: float
     lanes: tuple[str, ...] = ()
 
@@ -110,7 +104,6 @@ class CausalWork:
     l_max: int
     quad_attn_work: int
     overflow_rejections: int
-    mask_rejections: int
     prefix_reuse_ratio: float
     provider_usage_totals: Mapping[str, int] = field(default_factory=dict)
 
@@ -131,10 +124,20 @@ class CausalWork:
             l_max=0,
             quad_attn_work=0,
             overflow_rejections=0,
-            mask_rejections=0,
             prefix_reuse_ratio=0.0,
             lanes=(),
         )
+
+
+@dataclass(frozen=True)
+class HostResources:
+    """Local host compute and memory footprint consumed outside remote model calls."""
+
+    compute_seconds: float = 0.0
+    memory_bytes: int = 0
+
+    def is_nonzero(self) -> bool:
+        return self.compute_seconds > 0.0 or self.memory_bytes > 0
 
 
 @dataclass(frozen=True)
@@ -158,7 +161,7 @@ class CheckpointOutcome:
 
 @dataclass(frozen=True)
 class TrialResult:
-    """One evaluated harness map ``H : (M, W_eff, C_off) -> score`` on an ``EpisodeSpec``."""
+    """One evaluated harness map ``H : (M, W_eff) -> score`` (with metered ``work`` and ``host``)."""
 
     harness_id: str
     model_mask: tuple[str, ...]
@@ -169,7 +172,7 @@ class TrialResult:
     calls: tuple[CallRecord, ...]
     work: CausalWork
     responses: tuple[str, ...] = ()
-    off_wire_compute: Mapping[str, Any] = field(default_factory=dict)
+    host: HostResources = field(default_factory=HostResources)
 
     @property
     def mask_set(self) -> frozenset[str]:
@@ -208,15 +211,14 @@ class ComparisonResult:
     baseline_score: float
     stateless_score: Optional[float]
     score_diff: float  # score(X) - score(Y)
-    candidate_subtypes_baseline: bool  # X <: Y
-    baseline_subtypes_candidate: bool  # Y <: X
-    candidate_memogs_baseline: bool    # X < Y  (X <: Y and not Y <: X)
-    baseline_memogs_candidate: bool    # Y < X  (Y <: X and not X <: Y)
+    candidate_subtypes_baseline: bool  # X <: Y at (M, W_eff) -> score
+    baseline_subtypes_candidate: bool  # Y <: X at (M, W_eff) -> score
+    candidate_memogs_baseline: bool    # X < Y
+    baseline_memogs_candidate: bool    # Y < X
     verdict: str  # "candidate_memogs" | "baseline_memogs" | "tie" | "incomparable"
-    memory_lift: Optional[float]  # score(X) - score(stateless) when In(X) <= In(stateless)
+    memory_lift: Optional[float]  # score(X) - score(stateless) when (M, W_eff) of X <= stateless
     by_model_ratios: Mapping[str, Mapping[str, float]]
-    strict_pareto_dominates: bool  # X < Y at work-inclusive input (M, W_eff, C_off, v)
-    off_wire_unaccounted: bool = False
+    strict_pareto_dominates: bool  # X < Y at (M, W_eff, v, host) -> score
 
 
 @dataclass(frozen=True)

@@ -1,22 +1,22 @@
 """Product-space causal work metering and function-variance subtyping order.
 
-Every harness trial is a map ``H : In -> Out`` ordered contravariantly on demanded inputs
-``In`` and covariantly on delivered score ``Out``:
+Every harness trial is a map ``H : In -> Out`` ordered contravariantly on inputs ``In``
+and covariantly on score ``Out``:
 
     X <: Y   iff   In(X) <= In(Y)  and  Out(X) >= Out(Y)
     X <  Y   iff   X <: Y  and  not (Y <: X)
 
-where ``In`` is either capability inputs ``(M, W_eff, C_off)`` (giving ``memogs``) or
-work-inclusive inputs ``(M, W_eff, C_off, oplus_m v_m)`` (giving work-level Pareto dominance).
+where ``In`` is either capability inputs ``(M, W_eff)`` (giving ``memogs``) or
+resource-inclusive inputs ``(M, W_eff, oplus_m v_m, host)`` (giving work+host Pareto dominance).
 """
 
 from __future__ import annotations
 
 import math
 import re
-from typing import Any, Mapping, Sequence
+from typing import Any, Sequence
 
-from .types import CallRecord, CausalWork, ModelWork, TrialResult
+from .types import CallRecord, CausalWork, HostResources, ModelWork, TrialResult
 
 # Whitespace-attached word/symbol canonical tokenization matching BPE pre-tokenization scale.
 _TOKEN_RE = re.compile(r"\s*\w+|\s*[^\w\s]+", re.UNICODE)
@@ -47,23 +47,15 @@ def spec_le(
     *,
     mask_x: frozenset[str],
     window_x: int,
-    off_wire_x: Mapping[str, Any] | None,
     mask_y: frozenset[str],
     window_y: int,
-    off_wire_y: Mapping[str, Any] | None,
 ) -> bool:
-    """Contravariant input order ``(M, W_eff, C_off)``: ``M_x <= M_y``, ``W_x <= W_y``, ``C_x <= C_y``.
-
-    ``C_off`` uses the flat pointed poset (``{} <= c`` for all ``c``, and ``a <= b`` iff ``a == b``).
-    """
-    ox = dict(off_wire_x or {})
-    oy = dict(off_wire_y or {})
-    off_le = (not ox) or (ox == oy)
-    return (mask_x <= mask_y) and (effective_window(window_x) <= effective_window(window_y)) and off_le
+    """Contravariant capability order ``(M, W_eff)``: ``M_x <= M_y`` and ``W_x <= W_y``."""
+    return (mask_x <= mask_y) and (effective_window(window_x) <= effective_window(window_y))
 
 
 def work_le(work_x: CausalWork, work_y: CausalWork) -> bool:
-    """Product-space work order ``v_m(X) <= v_m(Y)`` componentwise for every model ``m``."""
+    """Product-space wire work order ``v_m(X) <= v_m(Y)`` componentwise for every model ``m``."""
     for m in work_x.models() | work_y.models():
         xm = work_x.work_for(m).component_tuple()
         ym = work_y.work_for(m).component_tuple()
@@ -72,18 +64,21 @@ def work_le(work_x: CausalWork, work_y: CausalWork) -> bool:
     return True
 
 
+def host_le(host_x: HostResources, host_y: HostResources) -> bool:
+    """Local host resource order: ``compute_x <= compute_y`` and ``memory_x <= memory_y``."""
+    return (host_x.compute_seconds <= host_y.compute_seconds) and (host_x.memory_bytes <= host_y.memory_bytes)
+
+
 def subtypes(x: TrialResult, y: TrialResult, *, include_work: bool = False) -> bool:
-    """Function-variance subtyping preorder ``X <: Y`` (contravariant in ``In``, covariant in ``score``)."""
+    """Function-variance subtyping order ``X <: Y`` (contravariant in ``In``, covariant in ``score``)."""
     in_le = spec_le(
         mask_x=x.mask_set,
         window_x=x.window_ceiling_tokens,
-        off_wire_x=x.off_wire_compute,
         mask_y=y.mask_set,
         window_y=y.window_ceiling_tokens,
-        off_wire_y=y.off_wire_compute,
     )
     if include_work:
-        in_le = in_le and work_le(x.work, y.work)
+        in_le = in_le and work_le(x.work, y.work) and host_le(x.host, y.host)
     return in_le and (x.score >= y.score)
 
 
@@ -141,19 +136,18 @@ class PartitionedPrefixTracker:
 
 def aggregate_causal_work(calls: Sequence[CallRecord]) -> CausalWork:
     """Aggregate wire ``CallRecord``s into per-model ``ModelWork`` vectors plus raw totals."""
-    acc: dict[str, list[Any]] = {}
+    acc: dict[str, list[int]] = {}
+    lanes_by_model: dict[str, set[str]] = {}
     usage_totals: dict[str, int] = {}
 
     for c in calls:
         m_key = c.model_id or "unknown"
         row = acc.get(m_key)
         if row is None:
-            row = [0, 0, 0, 0, 0, 0, 0, 0, 0, set()]
+            row = [0, 0, 0, 0, 0, 0, 0, 0]
             acc[m_key] = row
-        row[9].add(c.lane)
-        if c.mask_rejected:
-            row[8] += 1
-            continue
+            lanes_by_model[m_key] = set()
+        lanes_by_model[m_key].add(c.lane)
         if c.overflow_rejected:
             row[7] += 1
             continue
@@ -185,10 +179,9 @@ def aggregate_causal_work(calls: Sequence[CallRecord]) -> CausalWork:
     tot_lmax = 0
     tot_quad = 0
     tot_ovf = 0
-    tot_mrej = 0
 
     for m_key in sorted(acc):
-        vr, vc, vlc, vg, cnt, lm, qw, ovf, mrej, lanes_set = acc[m_key]
+        vr, vc, vlc, vg, cnt, lm, qw, ovf = acc[m_key]
         reuse = (1.0 - (vc / vr)) if vr > 0 else 0.0
         by_model[m_key] = ModelWork(
             model_id=m_key,
@@ -200,9 +193,8 @@ def aggregate_causal_work(calls: Sequence[CallRecord]) -> CausalWork:
             l_max=lm,
             quad_attn_work=qw,
             overflow_rejections=ovf,
-            mask_rejections=mrej,
             prefix_reuse_ratio=reuse,
-            lanes=tuple(sorted(lanes_set)),
+            lanes=tuple(sorted(lanes_by_model[m_key])),
         )
         tot_read += vr
         tot_churn += vc
@@ -213,7 +205,6 @@ def aggregate_causal_work(calls: Sequence[CallRecord]) -> CausalWork:
             tot_lmax = lm
         tot_quad += qw
         tot_ovf += ovf
-        tot_mrej += mrej
 
     tot_reuse = (1.0 - (tot_churn / tot_read)) if tot_read > 0 else 0.0
     return CausalWork(
@@ -226,7 +217,6 @@ def aggregate_causal_work(calls: Sequence[CallRecord]) -> CausalWork:
         l_max=tot_lmax,
         quad_attn_work=tot_quad,
         overflow_rejections=tot_ovf,
-        mask_rejections=tot_mrej,
         prefix_reuse_ratio=tot_reuse,
         provider_usage_totals=usage_totals,
     )

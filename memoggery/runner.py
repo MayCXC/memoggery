@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import Any, Iterable, Mapping, Optional, Sequence
+from typing import Iterable, Optional, Sequence
 
 from .causal_work import (
     canonical_tokenize,
@@ -18,6 +18,7 @@ from .types import (
     CheckpointOutcome,
     ComparisonResult,
     DecaySurface,
+    HostResources,
     TrialResult,
 )
 from .workload import Workload
@@ -43,22 +44,19 @@ def run_trial(
     workload: Workload,
     upstream_url: Optional[str] = None,
     local_handler: Optional[LocalUpstreamHandler] = None,
-    enforce_mask: bool = True,
-    off_wire_compute: Optional[Mapping[str, Any]] = None,
+    host: Optional[HostResources] = None,
 ) -> TrialResult:
     """Execute one 2D ``X[0..S-1][0..T_s-1]`` episode through ``WireMeteringProxy``."""
     ep = workload.episode
     workspace_dir = workload.prepare_workspace()
     checkpoints: list[CheckpointOutcome] = []
     responses: list[str] = []
-    declared_mask = tuple(sorted(harness.model_mask))
 
     try:
         with WireMeteringProxy(
             window_ceiling_tokens=ep.window_ceiling_tokens,
             upstream_url=upstream_url,
             local_handler=local_handler,
-            allowed_models=harness.model_mask if (enforce_mask and harness.model_mask) else None,
         ) as proxy:
             harness.start_episode(
                 workspace_dir=workspace_dir,
@@ -108,7 +106,7 @@ def run_trial(
     finally:
         workload.cleanup_workspace(workspace_dir)
 
-    final_mask = declared_mask if declared_mask else tuple(sorted(work.models()))
+    final_mask = tuple(sorted(set(harness.model_mask) | set(work.models())))
     return TrialResult(
         harness_id=harness.harness_id,
         model_mask=final_mask,
@@ -119,35 +117,16 @@ def run_trial(
         calls=calls,
         work=work,
         responses=tuple(responses),
-        off_wire_compute=dict(off_wire_compute or {}),
+        host=host if host is not None else HostResources(),
     )
-
-
-def _verify_wire_model_mask(trial: TrialResult) -> None:
-    """Verify every accepted wire call used a model contained in ``trial.model_mask``."""
-    mask = trial.mask_set
-    outside = sorted(
-        {
-            c.model_id
-            for c in trial.calls
-            if not c.rejected and c.model_id and c.model_id not in mask
-        }
-    )
-    if outside:
-        raise ValueError(
-            f"Trial {trial.harness_id!r} declared model_mask={list(trial.model_mask)!r} "
-            f"but accepted wire calls used models outside mask: {outside!r}"
-        )
 
 
 def memogs(candidate: TrialResult, baseline: TrialResult) -> bool:
-    """True iff ``candidate < baseline`` under ``(M, W_eff, C_off) -> score`` function variance."""
+    """True iff ``candidate < baseline`` under ``(M, W_eff) -> score`` function variance."""
     if candidate.episode_id != baseline.episode_id:
         raise ValueError(
             f"Comparison requires identical episode_id: {candidate.episode_id!r} != {baseline.episode_id!r}"
         )
-    _verify_wire_model_mask(candidate)
-    _verify_wire_model_mask(baseline)
     return strictly_subtypes(candidate, baseline, include_work=False)
 
 
@@ -167,7 +146,6 @@ def best_score_for_mask(
     for t in trials:
         if t.episode_id != ep_id:
             raise ValueError("All trials in a lattice query must share identical episode_id")
-        _verify_wire_model_mask(t)
         if t.mask_set <= target_mask and effective_window(t.window_ceiling_tokens) <= target_w:
             eligible.append(t)
     if not eligible:
@@ -186,7 +164,6 @@ def lattice_frontier(trials: Sequence[TrialResult]) -> tuple[TrialResult, ...]:
     for t in trials:
         if t.episode_id != ep_id:
             raise ValueError("All trials in lattice_frontier must share identical episode_id")
-        _verify_wire_model_mask(t)
     out: list[TrialResult] = []
     for i, t in enumerate(trials):
         dominated = any((j != i) and memogs(other, t) for j, other in enumerate(trials))
@@ -206,13 +183,8 @@ def compare_harnesses(
         raise ValueError(
             f"Comparison requires identical episode_id: {candidate.episode_id!r} != {baseline.episode_id!r}"
         )
-
-    _verify_wire_model_mask(candidate)
-    _verify_wire_model_mask(baseline)
-    if stateless is not None:
-        if stateless.episode_id != baseline.episode_id:
-            raise ValueError("stateless trial must match episode_id")
-        _verify_wire_model_mask(stateless)
+    if stateless is not None and stateless.episode_id != baseline.episode_id:
+        raise ValueError("stateless trial must match episode_id")
 
     x_sub_y = subtypes(candidate, baseline, include_work=False)
     y_sub_x = subtypes(baseline, candidate, include_work=False)
@@ -233,10 +205,8 @@ def compare_harnesses(
         if spec_le(
             mask_x=candidate.mask_set,
             window_x=candidate.window_ceiling_tokens,
-            off_wire_x=candidate.off_wire_compute,
             mask_y=stateless.mask_set,
             window_y=stateless.window_ceiling_tokens,
-            off_wire_y=stateless.off_wire_compute,
         ):
             mem_lift = candidate.score - stateless.score
 
@@ -280,7 +250,6 @@ def compare_harnesses(
         memory_lift=mem_lift,
         by_model_ratios=by_model_ratios,
         strict_pareto_dominates=strictly_subtypes(candidate, baseline, include_work=True),
-        off_wire_unaccounted=bool(candidate.off_wire_compute or baseline.off_wire_compute),
     )
 
 
