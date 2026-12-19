@@ -1,18 +1,26 @@
 # memoggery
 
-Evaluation and model-mask comparison of agent memory harnesses on identical inputs.
+Evaluation and comparison of agent memory harnesses on identical episodes via function variance.
 
-Every harness trial runs with an explicit wire-enforced **model mask** $`M(X)`$ (the set of models the harness has access to). A trial's score distributes upward to every superset mask $`T \supseteq M(X)`$. Harness $`X`$ **memogs** harness $`Y`$ on identical episode $`E`$ and active context ceiling $`W`$ iff $`M(X)`$ is an improper subset of $`M(Y)`$ and $`X`$ scores strictly higher:
+Every harness trial is typed as a map from **contravariant capability requirements** to **covariant verified score**:
 
 ```math
-X \text{ memogs } Y \;\iff\; M(X) \subseteq M(Y) \;\land\; \mathrm{score}(X) > \mathrm{score}(Y)
+H : \mathrm{Cap}(H) = \left(M(H),\; W_{\mathrm{eff}}(H),\; C_{\mathrm{off}}(H)\right) \;\longrightarrow\; \mathrm{score}(H) \in [0, 1]
 ```
 
-- Equal masks ($`M(X) = M(Y)`$) and higher score: $`X`$ memogs $`Y`$.
-- Strict subset ($`M(X) \subset M(Y)`$) and higher score: $`X`$ memogs $`Y`$ without using $`Y`$'s extra models.
-- Disjoint masks or higher score only via a model outside $`M(Y)`$: incomparable (neither memogs the other).
+where $`M(H)`$ is the wire-enforced model mask (the set of models $`H`$ has access to), $`W_{\mathrm{eff}}(H)`$ is the active context ceiling ($`W_{\mathrm{eff}}(0) = +\infty`$), and $`C_{\mathrm{off}}(H)`$ is declared off-wire compute. Requirements are ordered productwise by $`(\subseteq,\; \le,\; \le)`$: demanding fewer models or a tighter context window means running in a superset of deployment environments.
 
-On any mask $`T`$, the lattice score is $`\max\{\mathrm{score}(X) : M(X) \subseteq T\}`$, and the unmogged frontier consists of all trials not memogged by any other trial.
+On the exact same episode $`E`$, harness $`X`$ **memogs** harness $`Y`$ iff $`X`$ strictly extends $`Y`$ under function variance:
+
+```math
+X \text{ memogs } Y \;\iff\; \mathrm{Cap}(X) \le \mathrm{Cap}(Y) \;\land\; \mathrm{score}(X) \ge \mathrm{score}(Y) \;\land\; \left(\mathrm{score}(X) > \mathrm{score}(Y) \;\lor\; \mathrm{Cap}(X) < \mathrm{Cap}(Y)\right)
+```
+
+- Equal $`(M, W)`$ and strictly higher score: $`X`$ memogs $`Y`$.
+- Strict subset of models ($`M(X) \subset M(Y)`$) or strictly tighter ceiling ($`W_{\mathrm{eff}}(X) < W_{\mathrm{eff}}(Y)`$) with $`\mathrm{score}(X) \ge \mathrm{score}(Y)`$: $`X`$ memogs $`Y`$.
+- Disjoint masks, or higher score obtained only via extra models or a larger context ceiling: incomparable.
+
+A trial's score distributes upward to every environment $`(M', W')`$ satisfying $`M(X) \subseteq M'`$ and $`W_{\mathrm{eff}}(X) \le W'_{\mathrm{eff}}`$; the unmogged frontier consists of all maximal trials on this lattice.
 
 ## Evaluation Model
 
@@ -21,13 +29,13 @@ An episode is a 2D array of turns `X[0..S-1][0..T_s-1]` executed over a persiste
 - `send_turn(prompt)` ($`T_t`$): executes one turn inside the active session under proxy-enforced ceiling $`W`$.
 - `reset_session(session_id)` ($`R_s`$): resets working context while keeping the harness's persistent store intact.
 
-Each verifier checkpoint at $`(s_q, t_q)`$ with dependency session $`s_0`$ records a deterministic score in $`[0, 1]`$ at coordinate:
+Each verifier checkpoint at $`(s_q, t_q)`$ with dependency session $`s_0`$ records a deterministic score in $`[0, 1]`$ at exogenous coordinate:
 
 ```math
-(\Delta s,\; \Delta\tau) \;=\; \left(\, s_q - s_0,\;\; \frac{\mathrm{Tok}_{\mathrm{gen}}(s_q, t_q)}{W} \,\right)
+(\Delta s,\; \Delta\tau) \;=\; \left(\, s_q - s_0,\;\; \frac{\mathrm{Tok}_{\mathrm{exo}}(s_q, t_q)}{W} \,\right)
 ```
 
-Score decay across resets and context depth is summarized by fitting:
+where $`\mathrm{Tok}_{\mathrm{exo}}(s_q, t_q)`$ counts only exogenous episode prompt tokens (invariant across harnesses and $`W`$; $`\Delta\tau = 0`$ when $`W = +\infty`$). Score decay across resets and window pressure is summarized by fitting:
 
 ```math
 \mathrm{score}(\Delta s, \Delta\tau) \;=\; s_0 + g_s \log_2(1+\Delta s) + g_\tau \log_2(1+\Delta\tau) + c \log_2(1+\Delta s)\log_2(1+\Delta\tau)
@@ -39,10 +47,10 @@ together with empirical capacity boundaries $`(s^*, \tau^*)`$ at tolerance $`\va
 
 All inference traffic routes through `WireMeteringProxy`:
 
-- Any request naming a model outside the harness's `model_mask` is rejected on the wire (HTTP `403 model_not_in_mask`).
+- Requests naming a model outside the harness's `model_mask` are rejected on the wire (HTTP `403 model_not_in_mask`).
 - Every generative call obeys active context ceiling $`W`$ (HTTP `400 context_length_exceeded`).
 - Prefix reuse $`P_i = \max_{j < i,\, m_j = m_i} \mathrm{LCP}(x_j, x_i)`$ is tracked in an isolated prefix trie per generative model $`m`$ (embedding calls carry zero prefix reuse).
-- Work is represented per model in the product space:
+- Work lives in the model-indexed product space:
 
 ```math
 v_m \;=\; \left(\, V_{\mathrm{read},m},\; V_{\mathrm{churn},m},\; V_{\mathrm{gen},m},\; M_m \,\right), \qquad v \;=\; \bigoplus_{m} v_m
@@ -51,7 +59,8 @@ v_m \;=\; \left(\, V_{\mathrm{read},m},\; V_{\mathrm{churn},m},\; V_{\mathrm{gen
 Results report:
 
 - `verdict`: `candidate_memogs`, `baseline_memogs`, `tie`, or `incomparable`
-- `strict_pareto_dominates`: true iff $`X`$ memogs $`Y`$ and $`v_m(X) \le v_m(Y)`$ componentwise for every model $`m`$
+- `memory_lift`: $`\mathrm{score}(X) - \mathrm{score}(\mathrm{stateless})`$ when $`\mathrm{Cap}(X) \le \mathrm{Cap}(\mathrm{stateless})`$
+- `strict_pareto_dominates`: strict function-variance dominance at the work-inclusive spec $`(\mathrm{Cap}(H), v(H)) \to \mathrm{score}(H)`$
 - `by_model_ratios` and scale-weighted regime projections (`stateless`, `prefix_kv`, `write_kv`, `ssm_linear`):
 
 ```math

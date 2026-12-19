@@ -1,4 +1,4 @@
-"""memoggery — evaluation and model-mask lattice comparison of agent memory harnesses."""
+"""memoggery — function-variance evaluation and comparison of agent memory harnesses."""
 
 from .causal_work import (
     DEFAULT_REGIMES,
@@ -6,6 +6,10 @@ from .causal_work import (
     PrefixTrieTracker,
     aggregate_causal_work,
     canonical_tokenize,
+    compare_capability_inputs,
+    compare_work_vectors,
+    effective_window,
+    is_strict_subtype,
     longest_common_prefix_len,
     model_regime_cost,
     project_regimes,
@@ -73,10 +77,14 @@ __all__ = [
     "build_ledger_repo_chain",
     "canonical_tokenize",
     "canonicalize_request_prefix",
+    "compare_capability_inputs",
     "compare_harnesses",
+    "compare_work_vectors",
     "dyadic_schedule",
+    "effective_window",
     "estimate_decay_surface",
     "is_inference_path",
+    "is_strict_subtype",
     "lattice_frontier",
     "longest_common_prefix_len",
     "memogs",

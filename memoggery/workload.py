@@ -340,7 +340,7 @@ def build_ledger_repo_chain(
     }
 
     episode = EpisodeSpec(
-        episode_id=f"ledger_chain_d{distractor_sessions}_W{window_ceiling_tokens}",
+        episode_id=f"ledger_chain_d{distractor_sessions}",
         workload="repo_chain",
         window_ceiling_tokens=window_ceiling_tokens,
         sessions=tuple(sessions),

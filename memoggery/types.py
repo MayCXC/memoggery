@@ -139,7 +139,7 @@ class CausalWork:
 
 @dataclass(frozen=True)
 class CheckpointOutcome:
-    """Executable verifier outcome at coordinate ``(s_q, t_q)``."""
+    """Executable verifier outcome at exogenous episode coordinate ``(Delta_s, Delta_tau)``."""
 
     checkpoint_id: str
     session_idx: int
@@ -147,7 +147,8 @@ class CheckpointOutcome:
     passed: bool
     score: float  # in [0.0, 1.0]
     delta_s: int  # hard resets crossed since dependency session
-    delta_tau: float  # generative intra-session token depth / W
+    delta_tau: float  # exogenous intra-session prompt tokens / W (0.0 when W == 0 / unbounded)
+    delta_tok_exo: int = 0  # exogenous intra-session prompt tokens (invariant across harnesses and W)
     detail: str = ""
 
     @property
@@ -157,12 +158,7 @@ class CheckpointOutcome:
 
 @dataclass(frozen=True)
 class TrialResult:
-    """Outcome of running one harness on one ``EpisodeSpec`` under model access mask ``model_mask``.
-
-    ``model_mask`` is the sorted tuple of model IDs the harness had access to (wire-enforced:
-    every accepted wire call must belong to ``model_mask``). A trial distributes its score
-    upward to every superset mask ``T >= set(model_mask)``.
-    """
+    """Outcome of running one harness on one ``EpisodeSpec`` under contravariant spec ``(M, W, off_wire)``."""
 
     harness_id: str
     model_mask: tuple[str, ...]
@@ -198,11 +194,7 @@ class TrialResult:
 
 @dataclass(frozen=True)
 class RegimeProjection:
-    """Scale-weighted work ratio ``Phi_A(X) / Phi_A(Y)`` under physical regime ``A``.
-
-    When multiple models appear across ``X`` and ``Y`` without explicit relative ``model_scales``
-    (or when off-wire compute is declared), ``ratio`` and ``net_gain`` are ``None``.
-    """
+    """Scale-weighted work ratio ``Phi_A(X) / Phi_A(Y)`` under physical regime ``A``."""
 
     regime: str
     baseline_cost: Optional[float]
@@ -214,33 +206,28 @@ class RegimeProjection:
 
 @dataclass(frozen=True)
 class ComparisonResult:
-    """Lattice comparison of harness ``X`` (candidate) against harness ``Y`` (baseline) on identical inputs.
-
-    ``X`` memogs ``Y`` iff ``mask(X) <= mask(Y)`` (improper subset) and ``score(X) > score(Y)``
-    (with no unmatched off-wire compute in ``X``).
-    ``Y`` memogs ``X`` iff ``mask(Y) <= mask(X)`` (improper subset) and ``score(Y) > score(X)``
-    (with no unmatched off-wire compute in ``Y``).
-    """
+    """Function-variance comparison of harness ``X`` (candidate) against ``Y`` (baseline) on identical ``episode_id``."""
 
     candidate_id: str  # harness X
     baseline_id: str   # harness Y
     candidate_mask: tuple[str, ...]
     baseline_mask: tuple[str, ...]
+    candidate_window: int
+    baseline_window: int
     episode_id: str
     workload: str
-    window_ceiling_tokens: int
     candidate_score: float
     baseline_score: float
     stateless_score: Optional[float]
     score_diff: float  # score(X) - score(Y)
-    candidate_subset_of_baseline: bool  # mask(X) <= mask(Y)
-    baseline_subset_of_candidate: bool  # mask(Y) <= mask(X)
-    candidate_memogs_baseline: bool     # X memogs Y
-    baseline_memogs_candidate: bool     # Y memogs X
+    candidate_cap_le_baseline: bool  # Cap(X) <= Cap(Y)
+    baseline_cap_le_candidate: bool  # Cap(Y) <= Cap(X)
+    candidate_memogs_baseline: bool  # X strictly extends Y under Cap -> score
+    baseline_memogs_candidate: bool  # Y strictly extends X under Cap -> score
     verdict: str  # "candidate_memogs" | "baseline_memogs" | "tie" | "incomparable"
-    memory_lift: Optional[float]  # score(X) - score(stateless) when mask(stateless) <= mask(X) or vice versa
+    memory_lift: Optional[float]  # score(X) - score(stateless) when Cap(X) <= Cap(stateless)
     by_model_ratios: Mapping[str, Mapping[str, float]]
-    strict_pareto_dominates: bool
+    strict_pareto_dominates: bool  # X strictly extends Y under (Cap, v) -> score
     regimes: tuple[RegimeProjection, ...]
     off_wire_unaccounted: bool = False
 

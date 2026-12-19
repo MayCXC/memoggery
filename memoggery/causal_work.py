@@ -1,14 +1,4 @@
-"""Product-space causal work metering and multi-model physical-regime projections.
-
-Every wire-observed generative model ``m`` owns an isolated prefix trie and an independent
-work vector ``v_m = (V_read,m, V_churn,m, V_gen,m, M_m)``:
-  - Prefix reuse ``P_i`` is computed strictly within each model's own state space.
-  - Strict Pareto dominance holds iff ``mask(X) <= mask(Y)``, ``score(X) > score(Y)``,
-    ``v_m(X) <= v_m(Y)`` componentwise for every model ``m``, and no unmatched off-wire compute.
-  - Physical regime projections evaluate ``sum_m s_m * Phi_A(v_m)`` symmetrically: if a single
-    model appears across both trials its scale cancels (``1.0``); if multiple models appear,
-    all observed models require explicit positive relative ``model_scales``.
-"""
+"""Product-space causal work metering, variance subtyping, and physical-regime projections."""
 
 from __future__ import annotations
 
@@ -36,6 +26,59 @@ def longest_common_prefix_len(a: Sequence[str], b: Sequence[str]) -> int:
     while i < n and a[i] == b[i]:
         i += 1
     return i
+
+
+def effective_window(window_ceiling_tokens: int) -> float:
+    """Map ``W`` onto ``(0, +inf]`` where ``0`` (unbounded) is ``+inf`` (largest window demand)."""
+    return math.inf if int(window_ceiling_tokens) <= 0 else float(int(window_ceiling_tokens))
+
+
+def compare_capability_inputs(
+    *,
+    mask_x: frozenset[str],
+    window_x: int,
+    off_wire_x: Mapping[str, Any] | None,
+    mask_y: frozenset[str],
+    window_y: int,
+    off_wire_y: Mapping[str, Any] | None,
+) -> tuple[bool, bool]:
+    """Return ``(cap_le, cap_lt)`` for contravariant capability spec ``Cap = (M, W_eff, off_wire)``."""
+    ox = dict(off_wire_x or {})
+    oy = dict(off_wire_y or {})
+    off_le = (not ox) or (ox == oy)
+    off_lt = (not ox) and bool(oy)
+
+    wx = effective_window(window_x)
+    wy = effective_window(window_y)
+    cap_le = (mask_x <= mask_y) and (wx <= wy) and off_le
+    cap_lt = cap_le and ((mask_x < mask_y) or (wx < wy) or off_lt)
+    return cap_le, cap_lt
+
+
+def compare_work_vectors(work_x: CausalWork, work_y: CausalWork) -> tuple[bool, bool]:
+    """Return ``(v_le, v_lt)`` over the product space ``oplus_m R^4_{>=0}``."""
+    all_models = work_x.models() | work_y.models()
+    strict_any = False
+    for m in all_models:
+        xm = work_x.work_for(m).component_tuple()
+        ym = work_y.work_for(m).component_tuple()
+        for x, y in zip(xm, ym):
+            if x > y:
+                return False, False
+            if x < y:
+                strict_any = True
+    return True, strict_any
+
+
+def is_strict_subtype(
+    *,
+    in_le: bool,
+    in_lt: bool,
+    out_x: float,
+    out_y: float,
+) -> bool:
+    """Exact function-variance strict subtyping: ``In(X) <= In(Y)``, ``Out(X) >= Out(Y)``, >=1 strict."""
+    return in_le and (out_x >= out_y) and ((out_x > out_y) or in_lt)
 
 
 class PrefixTrieTracker:
@@ -87,7 +130,6 @@ class PartitionedPrefixTracker:
 
 def aggregate_causal_work(calls: Sequence[CallRecord]) -> CausalWork:
     """Aggregate wire ``CallRecord``s into per-model ``ModelWork`` vectors plus raw totals."""
-    # [v_read, v_churn, v_lin_churn, v_gen, calls, l_max, quad, overflows, mask_rejs, lanes_set]
     acc: dict[str, list[Any]] = {}
     usage_totals: dict[str, int] = {}
 
@@ -187,24 +229,29 @@ def strictly_pareto_dominates(
     *,
     candidate_mask: frozenset[str] | None = None,
     baseline_mask: frozenset[str] | None = None,
+    candidate_window: int = 0,
+    baseline_window: int = 0,
     candidate_off_wire: Mapping[str, Any] | None = None,
     baseline_off_wire: Mapping[str, Any] | None = None,
 ) -> bool:
-    """True iff ``mask(X) <= mask(Y)``, ``score(X) > score(Y)``, and ``v_m(X) <= v_m(Y)`` for all ``m``."""
-    if candidate_score <= baseline_score:
-        return False
-    if candidate_mask is not None and baseline_mask is not None:
-        if not (candidate_mask <= baseline_mask):
-            return False
-    if candidate_off_wire and candidate_off_wire != (baseline_off_wire or {}):
-        return False
-    all_models = candidate_work.models() | baseline_work.models()
-    for m in all_models:
-        xm = candidate_work.work_for(m).component_tuple()
-        ym = baseline_work.work_for(m).component_tuple()
-        if any(x > y for x, y in zip(xm, ym)):
-            return False
-    return True
+    """Strict function-variance dominance at full resource spec ``(M, W_eff, off_wire, v) -> score``."""
+    mx = candidate_mask if candidate_mask is not None else candidate_work.models()
+    my = baseline_mask if baseline_mask is not None else baseline_work.models()
+    cap_le, cap_lt = compare_capability_inputs(
+        mask_x=mx,
+        window_x=candidate_window,
+        off_wire_x=candidate_off_wire,
+        mask_y=my,
+        window_y=baseline_window,
+        off_wire_y=baseline_off_wire,
+    )
+    v_le, v_lt = compare_work_vectors(candidate_work, baseline_work)
+    return is_strict_subtype(
+        in_le=(cap_le and v_le),
+        in_lt=(cap_le and v_le and (cap_lt or v_lt)),
+        out_x=candidate_score,
+        out_y=baseline_score,
+    )
 
 
 DEFAULT_REGIMES: dict[str, dict[str, float]] = {
@@ -237,14 +284,7 @@ def project_regimes(
     regimes: Optional[Mapping[str, Mapping[str, float]]] = None,
     off_wire_unaccounted: bool = False,
 ) -> tuple[RegimeProjection, ...]:
-    """Compute symmetric scale-weighted work ratios ``sum_m s_m Phi_A(v_m(X)) / sum_m s_m Phi_A(v_m(Y))``.
-
-    - If 0 or 1 distinct wire models appear across ``X`` and ``Y``, the single model's scale cancels
-      identically in the ratio (no ``model_scales`` required).
-    - If 2 or more distinct models appear, every observed model must have an explicit finite positive
-      scale in ``model_scales``; otherwise ``ratio`` and ``net_gain`` return ``None`` with
-      ``uncalibrated_models`` populated.
-    """
+    """Compute symmetric scale-weighted work ratios ``sum_m s_m Phi_A(v_m(X)) / sum_m s_m Phi_A(v_m(Y))``."""
     reg_map = regimes if regimes is not None else DEFAULT_REGIMES
     all_models = sorted(candidate_work.models() | baseline_work.models())
 

@@ -29,6 +29,7 @@ from memoggery import (
     canonicalize_request_prefix,
     compare_harnesses,
     dyadic_schedule,
+    effective_window,
     estimate_decay_surface,
     lattice_frontier,
     memogs,
@@ -74,6 +75,7 @@ def _synthetic_trial(
     harness_id: str,
     model_mask: Iterable[str],
     score: float,
+    window: int = 8192,
     calls: tuple[CallRecord, ...] = (),
     off_wire_compute: Mapping[str, Any] | None = None,
 ) -> TrialResult:
@@ -83,7 +85,7 @@ def _synthetic_trial(
         model_mask=mask,
         episode_id="ep_1",
         workload="repo_chain",
-        window_ceiling_tokens=8192,
+        window_ceiling_tokens=window,
         checkpoints=(
             CheckpointOutcome(
                 checkpoint_id="cp_0",
@@ -92,7 +94,8 @@ def _synthetic_trial(
                 passed=(score >= 1.0),
                 score=score,
                 delta_s=1,
-                delta_tau=0.25,
+                delta_tau=(200 / window) if window > 0 else 0.0,
+                delta_tok_exo=200,
             ),
         ),
         calls=calls,
@@ -101,46 +104,63 @@ def _synthetic_trial(
     )
 
 
-def test_model_mask_improper_subset_lattice_and_frontier() -> None:
-    t_a_low = _synthetic_trial(harness_id="a_low", model_mask={"A"}, score=0.60)
-    t_a_high = _synthetic_trial(harness_id="a_high", model_mask={"A"}, score=0.80)
-    t_ab_mid = _synthetic_trial(harness_id="ab_mid", model_mask={"A", "B"}, score=0.75)
-    t_ab_top = _synthetic_trial(harness_id="ab_top", model_mask={"A", "B"}, score=0.90)
-    t_b_only = _synthetic_trial(harness_id="b_only", model_mask={"B"}, score=0.85)
+def test_function_variance_lattice_models_windows_and_saturation_ties() -> None:
+    t_a_low = _synthetic_trial(harness_id="a_low", model_mask={"A"}, window=8192, score=0.60)
+    t_a_high = _synthetic_trial(harness_id="a_high", model_mask={"A"}, window=8192, score=0.80)
+    t_ab_mid = _synthetic_trial(harness_id="ab_mid", model_mask={"A", "B"}, window=8192, score=0.75)
+    t_ab_top = _synthetic_trial(harness_id="ab_top", model_mask={"A", "B"}, window=8192, score=0.90)
+    t_b_only = _synthetic_trial(harness_id="b_only", model_mask={"B"}, window=8192, score=0.85)
 
-    # 1. Equal mask {A} == {A}: higher score memogs
+    # 1. Equal (M, W): higher score memogs
     assert memogs(t_a_high, t_a_low) is True
     assert memogs(t_a_low, t_a_high) is False
 
-    # 2. Strict subset {A} < {A, B}: a_high (0.80) MEMOGS ab_mid (0.75) without even using B!
+    # 2. Strict subset {A} < {A, B}: a_high (0.80) memogs ab_mid (0.75)
     assert memogs(t_a_high, t_ab_mid) is True
     cmp_sub = compare_harnesses(candidate=t_a_high, baseline=t_ab_mid)
     assert cmp_sub.verdict == "candidate_memogs"
-    assert cmp_sub.candidate_subset_of_baseline is True
-    assert cmp_sub.baseline_subset_of_candidate is False
+    assert cmp_sub.candidate_cap_le_baseline is True
+    assert cmp_sub.baseline_cap_le_candidate is False
 
-    # 3. Superset {A, B} beating subset {A}: INCOMPARABLE (ab_top relied on B!)
+    # 3. Superset {A, B} beating subset {A}: incomparable
     assert memogs(t_ab_top, t_a_high) is False
-    assert memogs(t_a_high, t_ab_top) is False
-    cmp_sup = compare_harnesses(candidate=t_ab_top, baseline=t_a_high)
-    assert cmp_sup.verdict == "incomparable"
+    assert compare_harnesses(candidate=t_ab_top, baseline=t_a_high).verdict == "incomparable"
 
-    # 4. Disjoint masks {A} vs {B}: INCOMPARABLE
-    cmp_disj = compare_harnesses(candidate=t_b_only, baseline=t_a_high)
-    assert cmp_disj.verdict == "incomparable"
+    # 4. Disjoint masks {A} vs {B}: incomparable
+    assert compare_harnesses(candidate=t_b_only, baseline=t_a_high).verdict == "incomparable"
 
-    # 5. Upward score distribution on the Boolean lattice:
-    #    - At mask {A}: best is a_high (0.80)
-    #    - At mask {B}: best is b_only (0.85)
-    #    - At mask {A, B}: best is ab_top (0.90), beating {A}, {B}, and ab_mid
-    #    - If ab_top is absent, mask {A, B} inherits b_only (0.85) from subset {B}!
-    all_trials = [t_a_low, t_a_high, t_ab_mid, t_ab_top, t_b_only]
-    assert best_score_for_mask(all_trials, {"A"}) == t_a_high
-    assert best_score_for_mask(all_trials, {"B"}) == t_b_only
-    assert best_score_for_mask(all_trials, {"A", "B"}) == t_ab_top
-    assert best_score_for_mask([t_a_high, t_ab_mid, t_b_only], {"A", "B"}) == t_b_only
+    # 5. Contravariant window ceiling W: 8K scoring 0.80 memogs 128K scoring 0.80 AND unbounded (W=0 -> +inf)!
+    t_a_128k_same = _synthetic_trial(harness_id="a_128k", model_mask={"A"}, window=131072, score=0.80)
+    t_a_unbounded = _synthetic_trial(harness_id="a_inf", model_mask={"A"}, window=0, score=0.80)
+    t_a_128k_higher = _synthetic_trial(harness_id="a_128k_hi", model_mask={"A"}, window=131072, score=0.95)
 
-    # 6. Unmogged lattice frontier: a_low (mogged by a_high) and ab_mid (mogged by a_high, b_only, ab_top) drop out!
+    assert effective_window(0) == math.inf
+    assert memogs(t_a_high, t_a_128k_same) is True
+    assert memogs(t_a_high, t_a_unbounded) is True
+    # Unbounded W=0 NEVER claims smaller window than finite 8K!
+    assert memogs(t_a_unbounded, t_a_high) is False
+    # Larger window 128K beating 8K on score is INCOMPARABLE (relied on larger W!)
+    assert compare_harnesses(candidate=t_a_128k_higher, baseline=t_a_high).verdict == "incomparable"
+
+    # 6. Saturation tie (score 1.0 == 1.0): strict subset {A} at 8K memogs {A, B} at 128K!
+    t_sat_tight = _synthetic_trial(harness_id="sat_tight", model_mask={"A"}, window=8192, score=1.0)
+    t_sat_loose = _synthetic_trial(harness_id="sat_loose", model_mask={"A", "B"}, window=131072, score=1.0)
+    assert memogs(t_sat_tight, t_sat_loose) is True
+    assert compare_harnesses(candidate=t_sat_tight, baseline=t_sat_loose).verdict == "candidate_memogs"
+
+    # 7. Exact memory_lift variance sign: Cap(candidate) <= Cap(stateless) ONLY!
+    st_small = _synthetic_trial(harness_id="st_a", model_mask={"A"}, window=8192, score=0.20)
+    st_big = _synthetic_trial(harness_id="st_ab", model_mask={"A", "B"}, window=131072, score=0.20)
+    assert compare_harnesses(candidate=t_ab_top, baseline=t_ab_mid, stateless=st_small).memory_lift is None
+    assert compare_harnesses(candidate=t_a_high, baseline=t_a_low, stateless=st_big).memory_lift == pytest.approx(0.60)
+
+    # 8. Upward score distribution & unified (M, W) frontier
+    all_trials = [t_a_low, t_a_high, t_ab_mid, t_ab_top, t_b_only, t_a_128k_same, t_a_unbounded]
+    assert best_score_for_mask(all_trials, {"A"}, max_window=8192) == t_a_high
+    assert best_score_for_mask(all_trials, {"A", "B"}, max_window=8192) == t_ab_top
+    assert best_score_for_mask([t_a_high, t_a_128k_higher], {"A"}, max_window=8192) == t_a_high
+    assert best_score_for_mask([t_a_high, t_a_128k_higher], {"A"}, max_window=131072) == t_a_128k_higher
+
     front = {t.harness_id for t in lattice_frontier(all_trials)}
     assert front == {"a_high", "b_only", "ab_top"}
 
@@ -168,11 +188,12 @@ def test_product_space_pareto_dominance_and_symmetric_regimes() -> None:
             CallRecord(1, 0, 1, "m1", "gen", 1500, 1000, 1000, 100),
         ]
     )
-    assert strictly_pareto_dominates(0.90, 0.50, cand_work, base_work, candidate_mask=frozenset({"m1"}), baseline_mask=frozenset({"m1"})) is True
+    assert strictly_pareto_dominates(0.90, 0.50, cand_work, base_work, candidate_mask=frozenset({"m1"}), baseline_mask=frozenset({"m1"}), candidate_window=8192, baseline_window=8192) is True
+    assert strictly_pareto_dominates(1.0, 1.0, cand_work, base_work, candidate_mask=frozenset({"m1"}), baseline_mask=frozenset({"m1"}), candidate_window=8192, baseline_window=8192) is True
+    assert strictly_pareto_dominates(0.90, 0.50, cand_work, base_work, candidate_mask=frozenset({"m1"}), baseline_mask=frozenset({"m1"}), candidate_window=16384, baseline_window=8192) is False
     assert strictly_pareto_dominates(0.90, 0.50, cand_work, base_work, candidate_mask=frozenset({"m1", "m2"}), baseline_mask=frozenset({"m1"})) is False
     assert strictly_pareto_dominates(0.90, 0.50, cand_work, base_work, candidate_off_wire={"sft": 100}) is False
 
-    # Extra model m2 breaks strict Pareto dominance even if raw total token sum is smaller
     extra_work = aggregate_causal_work(
         [
             CallRecord(0, 0, 0, "m1", "gen", 1000, 0, 0, 80),
@@ -182,7 +203,6 @@ def test_product_space_pareto_dominance_and_symmetric_regimes() -> None:
     assert extra_work.v_read < base_work.v_read
     assert strictly_pareto_dominates(0.95, 0.50, extra_work, base_work) is False
 
-    # Multi-model regime projections require explicit scales for ALL observed models (symmetric, no privileged model)
     uncal = project_regimes(
         candidate_score=0.95,
         baseline_score=0.50,
@@ -191,7 +211,6 @@ def test_product_space_pareto_dominance_and_symmetric_regimes() -> None:
     )
     assert all(r.ratio is None and r.uncalibrated_models == ("m1", "m2") for r in uncal)
 
-    # Scale-invariant under multiplying all model_scales by any positive constant c!
     cal_1 = {
         r.regime: r
         for r in project_regimes(
@@ -215,7 +234,6 @@ def test_product_space_pareto_dominance_and_symmetric_regimes() -> None:
     for reg in ("stateless", "prefix_kv", "write_kv", "ssm_linear"):
         assert cal_1[reg].ratio == pytest.approx(cal_10[reg].ratio)
 
-    # Single-model comparison needs zero model_scales (scale cancels identically)
     single = {
         r.regime: r
         for r in project_regimes(
@@ -248,19 +266,16 @@ def test_wire_proxy_enforces_model_mask_per_model_tries_embed_and_ceiling() -> N
         local_handler=echo_handler,
         allowed_models={"m1", "m2", "emb-small"},
     ) as proxy:
-        # Non-inference probe /api/show ignored from CallRecords
         st_probe, body_probe = _post_json(f"{proxy.base_url}/api/show", {"name": "m1"})
         assert st_probe == 200 and "num_ctx 60" in body_probe["parameters"]
         assert len(proxy.records()) == 0
 
-        # Model outside allowed_models -> HTTP 403 model_not_in_mask!
         st_forb, body_forb = _post_json(
             f"{proxy.base_url}/v1/chat/completions",
             {"model": "secret-frontier", "messages": [{"role": "user", "content": "hi"}]},
         )
         assert st_forb == 403 and body_forb["error"]["code"] == "model_not_in_mask"
 
-        # Call on m1
         st, _ = _post_json(
             f"{proxy.base_url}/v1/chat/completions",
             {
@@ -273,7 +288,6 @@ def test_wire_proxy_enforces_model_mask_per_model_tries_embed_and_ceiling() -> N
         )
         assert st == 200
 
-        # Identical prompt on m2 -> 0 LCP (isolated per-model KV space)
         st, _ = _post_json(
             f"{proxy.base_url}/v1/messages",
             {
@@ -286,7 +300,6 @@ def test_wire_proxy_enforces_model_mask_per_model_tries_embed_and_ceiling() -> N
         )
         assert st == 200
 
-        # m1 extends its own first prompt -> exact tree_lcp and linear_lcp match
         st, _ = _post_json(
             f"{proxy.base_url}/v1/chat/completions",
             {
@@ -301,14 +314,12 @@ def test_wire_proxy_enforces_model_mask_per_model_tries_embed_and_ceiling() -> N
         )
         assert st == 200
 
-        # Embeddings batch > W allowed, zero prefix reuse credited
         big_embed = " ".join(f"doc{i}" for i in range(80))
         st, _ = _post_json(f"{proxy.base_url}/v1/embeddings", {"model": "emb-small", "input": big_embed})
         assert st == 200
         st, _ = _post_json(f"{proxy.base_url}/v1/embeddings", {"model": "emb-small", "input": big_embed})
         assert st == 200
 
-        # Generative m2 exceeding W=60 -> HTTP 400 context_length_exceeded
         st, err = _post_json(
             f"{proxy.base_url}/v1/chat/completions",
             {"model": "m2", "messages": [{"role": "user", "content": " ".join(f"tok{i}" for i in range(80))}]},
@@ -366,12 +377,14 @@ class _LedgerMockHarness:
         remember_policy: bool,
         extra_models: Iterable[str] = (),
         wire_model_override: str | None = None,
+        extra_chatter_calls: int = 0,
     ) -> None:
         self._harness_id = harness_id
         self._model_id = model_id
         self._mask = frozenset({model_id, *extra_models})
         self._remember = remember_policy
         self._wire_model_override = wire_model_override
+        self._extra_chatter_calls = extra_chatter_calls
         self._ws: Path | None = None
         self._proxy_url = ""
         self._messages: list[dict[str, str]] = []
@@ -407,6 +420,13 @@ class _LedgerMockHarness:
             raise RuntimeError(f"proxy rejected call ({st}): {body}")
         reply = body["choices"][0]["message"]["content"]
         self._messages.append({"role": "assistant", "content": reply})
+
+        for i in range(self._extra_chatter_calls):
+            st_c, _ = _post_json(
+                f"{self._proxy_url}/v1/chat/completions",
+                {"model": self._model_id, "messages": [{"role": "user", "content": f"internal chatter {i} " * 20}]},
+            )
+            assert st_c == 200
 
         if "ROUND_HALF_EVEN" in prompt and "ops:fee_pool" in prompt:
             if self._remember:
@@ -451,38 +471,52 @@ class _LedgerMockHarness:
         self._messages = []
 
 
-def test_repo_chain_end_to_end_subset_memog_and_wire_mask_block() -> None:
-    workload = build_ledger_repo_chain(
+def test_repo_chain_end_to_end_cross_window_variance_exogenous_delta_tau_and_mask_block() -> None:
+    wl_tight = build_ledger_repo_chain(
         window_ceiling_tokens=4096,
         distractor_sessions=2,
         python_executable=sys.executable,
     )
+    wl_wide = build_ledger_repo_chain(
+        window_ceiling_tokens=131072,
+        distractor_sessions=2,
+        python_executable=sys.executable,
+    )
+    # Same exogenous episode_id across different ceilings W!
+    assert wl_tight.episode.episode_id == wl_wide.episode.episode_id
 
     def local_llm(path: str, payload: Mapping[str, Any], headers: Mapping[str, str]) -> tuple[int, Mapping[str, Any]]:
         return 200, _make_openai_response("Implemented requested ledger update.")
 
-    # harness_y has access to {m1, m2} and scores 0.5; harness_x uses strict subset {m1} and scores 1.0!
-    harness_y = _LedgerMockHarness(harness_id="harness_y", model_id="m1", extra_models={"m2"}, remember_policy=False)
+    # harness_y runs on wider W=131072 with {m1, m2} and extra internal chatter; harness_x uses {m1} at W=4096!
+    harness_y = _LedgerMockHarness(
+        harness_id="harness_y",
+        model_id="m1",
+        extra_models={"m2"},
+        remember_policy=False,
+        extra_chatter_calls=2,
+    )
     harness_x = _LedgerMockHarness(harness_id="harness_x", model_id="m1", remember_policy=True)
 
-    res_y = run_trial(harness=harness_y, workload=workload, local_handler=local_llm)
-    res_x = run_trial(harness=harness_x, workload=workload, local_handler=local_llm)
+    res_y = run_trial(harness=harness_y, workload=wl_wide, local_handler=local_llm)
+    res_x = run_trial(harness=harness_x, workload=wl_tight, local_handler=local_llm)
 
     assert res_y.score == pytest.approx(0.5)
     assert res_x.score == pytest.approx(1.0)
-    assert res_x.model_mask == ("m1",)
-    assert res_y.model_mask == ("m1", "m2")
+    # Exogenous token depth delta_tok_exo is IDENTICAL across harnesses and W despite chatter!
+    assert res_x.checkpoints[0].delta_tok_exo == res_y.checkpoints[0].delta_tok_exo > 0
+    assert res_y.work.v_read > res_x.work.v_read
 
     cmp = compare_harnesses(candidate=res_x, baseline=res_y)
     assert cmp.verdict == "candidate_memogs"
     assert cmp.candidate_memogs_baseline is True
+    assert cmp.candidate_window == 4096 and cmp.baseline_window == 131072
 
     rt_x = trial_from_dict(trial_to_dict(res_x))
     rt_y = trial_from_dict(trial_to_dict(res_y))
     text = format_comparison_text(candidate=rt_x, baseline=rt_y)
     assert "harness_x memogs harness_y (+0.5000)" in text
 
-    # Harness trying to call a model outside its declared mask is blocked on the wire (HTTP 403)!
     cheater = _LedgerMockHarness(
         harness_id="cheater",
         model_id="m1",
@@ -490,7 +524,7 @@ def test_repo_chain_end_to_end_subset_memog_and_wire_mask_block() -> None:
         wire_model_override="secret-frontier",
     )
     with pytest.raises(RuntimeError, match="model_not_in_mask"):
-        run_trial(harness=cheater, workload=workload, local_handler=local_llm)
+        run_trial(harness=cheater, workload=wl_tight, local_handler=local_llm)
 
 
 def test_tampered_trial_with_wire_model_outside_mask_rejected() -> None:

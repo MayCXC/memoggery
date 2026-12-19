@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from .causal_work import effective_window
 from .harness import HermesHarness
 from .proxy import WireMeteringProxy
 from .runner import compare_harnesses, estimate_decay_surface, lattice_frontier, run_trial
@@ -60,6 +61,10 @@ def _fmt_mask(mask: Sequence[str]) -> str:
     return "{" + ", ".join(mask) + "}"
 
 
+def _fmt_w(w: int) -> str:
+    return "inf" if int(w) <= 0 else str(int(w))
+
+
 def format_comparison_text(
     *,
     candidate: TrialResult,
@@ -85,16 +90,20 @@ def format_comparison_text(
     elif cmp.verdict == "tie":
         verdict = f"tie between {cmp.candidate_id} and {cmp.baseline_id} (+0.0000)"
     else:
-        verdict = f"incomparable ({cmp.candidate_id} mask={_fmt_mask(cmp.candidate_mask)} vs {cmp.baseline_id} mask={_fmt_mask(cmp.baseline_mask)}, diff={cmp.score_diff:+.4f})"
+        verdict = (
+            f"incomparable ({cmp.candidate_id} mask={_fmt_mask(cmp.candidate_mask)} W={_fmt_w(cmp.candidate_window)} "
+            f"vs {cmp.baseline_id} mask={_fmt_mask(cmp.baseline_mask)} W={_fmt_w(cmp.baseline_window)}, "
+            f"diff={cmp.score_diff:+.4f})"
+        )
 
     lines = [
-        f"memog | episode={cmp.episode_id} | W={cmp.window_ceiling_tokens}",
+        f"memog | episode={cmp.episode_id}",
         f"  result: {verdict} | pareto={cmp.strict_pareto_dominates}",
-        f"  {cmp.candidate_id:<18} score={cmp.candidate_score:.4f}  mask={_fmt_mask(cmp.candidate_mask)}",
-        f"  {cmp.baseline_id:<18} score={cmp.baseline_score:.4f}  mask={_fmt_mask(cmp.baseline_mask)}",
+        f"  {cmp.candidate_id:<18} score={cmp.candidate_score:.4f}  mask={_fmt_mask(cmp.candidate_mask)}  W={_fmt_w(cmp.candidate_window)}",
+        f"  {cmp.baseline_id:<18} score={cmp.baseline_score:.4f}  mask={_fmt_mask(cmp.baseline_mask)}  W={_fmt_w(cmp.baseline_window)}",
     ]
     if cmp.stateless_score is not None:
-        lift_str = f"  memory_lift={cmp.memory_lift:+.4f}" if cmp.memory_lift is not None else ""
+        lift_str = f"  memory_lift={cmp.memory_lift:+.4f}" if cmp.memory_lift is not None else "  memory_lift=uncomparable"
         lines.append(f"  {'stateless':<18} score={cmp.stateless_score:.4f}{lift_str}")
     if cmp.off_wire_unaccounted:
         lines.append("  off-wire compute declared: scalarized regime ratios withheld")
@@ -139,7 +148,7 @@ def _cmd_proxy(args: argparse.Namespace) -> int:
         allowed_models=allowed,
     )
     proxy.start()
-    print(f"memog proxy listening at {proxy.base_url} -> {args.upstream} (W={args.window})", flush=True)
+    print(f"memog proxy listening at {proxy.base_url} -> {args.upstream} (W={_fmt_w(args.window)})", flush=True)
     stop = False
 
     def _sig(_signum: int, _frame: Any) -> None:
@@ -185,8 +194,8 @@ def _cmd_frontier(args: argparse.Namespace) -> int:
     trials = [trial_from_dict(json.loads(Path(p).read_text(encoding="utf-8"))) for p in args.trials]
     front = lattice_frontier(trials)
     print(f"memog frontier ({len(front)}/{len(trials)} unmogged):")
-    for t in sorted(front, key=lambda r: (len(r.model_mask), -r.score, r.harness_id)):
-        print(f"  {t.harness_id:<20} score={t.score:.4f}  mask={_fmt_mask(t.model_mask)}")
+    for t in sorted(front, key=lambda r: (len(r.model_mask), effective_window(r.window_ceiling_tokens), -r.score, r.harness_id)):
+        print(f"  {t.harness_id:<20} score={t.score:.4f}  mask={_fmt_mask(t.model_mask)}  W={_fmt_w(t.window_ceiling_tokens)}")
     return 0
 
 
@@ -227,17 +236,17 @@ def _cmd_run_hermes_pair(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="memog", description="Paired memory harness evaluation and model-mask comparison")
+    p = argparse.ArgumentParser(prog="memog", description="Function-variance evaluation and comparison of memory harnesses")
     sub = p.add_subparsers(dest="command", required=True)
 
     sp_proxy = sub.add_parser("proxy", help="Run local wire-metering, model-mask, and window-ceiling proxy")
     sp_proxy.add_argument("--upstream", required=True, help="Upstream inference API base URL")
-    sp_proxy.add_argument("--window", type=int, default=8192, help="Enforced active context ceiling W (0 = unlimited)")
+    sp_proxy.add_argument("--window", type=int, default=8192, help="Enforced active context ceiling W (0 = unbounded)")
     sp_proxy.add_argument("--allow-model", action="append", default=[], help="Model ID permitted in model mask")
     sp_proxy.add_argument("--out", default=None, help="Optional JSON path for CausalWork summary on exit")
     sp_proxy.set_defaults(func=_cmd_proxy)
 
-    sp_cmp = sub.add_parser("compare", help="Compare two saved trial JSON files under the model-mask partial order")
+    sp_cmp = sub.add_parser("compare", help="Compare two saved trial JSON files under (M, W) -> score variance")
     sp_cmp.add_argument("--candidate", required=True, help="Candidate harness X trial JSON")
     sp_cmp.add_argument("--baseline", required=True, help="Baseline harness Y trial JSON")
     sp_cmp.add_argument("--stateless", default=None, help="Optional stateless-control trial JSON")
@@ -250,8 +259,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sp_cmp.set_defaults(func=_cmd_compare)
 
-    sp_fr = sub.add_parser("frontier", help="List unmogged trials on the model-mask lattice")
-    sp_fr.add_argument("trials", nargs="+", help="Saved trial JSON files for the same (episode_id, W)")
+    sp_fr = sub.add_parser("frontier", help="List unmogged trials on the (M, W) -> score lattice")
+    sp_fr.add_argument("trials", nargs="+", help="Saved trial JSON files for the same episode_id")
     sp_fr.set_defaults(func=_cmd_frontier)
 
     sp_hp = sub.add_parser("run-hermes-pair", help="Run baseline vs candidate Hermes configuration on ledger repo chain")

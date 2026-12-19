@@ -1,11 +1,18 @@
-"""2D episode runner, Boolean model-mask lattice comparison, and score-decay estimation."""
+"""2D episode runner, function-variance lattice comparison, and score-decay estimation."""
 
 from __future__ import annotations
 
 import math
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
-from .causal_work import project_regimes, strictly_pareto_dominates
+from .causal_work import (
+    canonical_tokenize,
+    compare_capability_inputs,
+    effective_window,
+    is_strict_subtype,
+    project_regimes,
+    strictly_pareto_dominates,
+)
 from .harness import Harness
 from .proxy import LocalUpstreamHandler, WireMeteringProxy
 from .types import (
@@ -42,8 +49,9 @@ def run_trial(
 ) -> TrialResult:
     """Execute one 2D ``X[0..S-1][0..T_s-1]`` episode through ``WireMeteringProxy``.
 
-    When ``enforce_mask`` is True (default), ``WireMeteringProxy`` enforces ``harness.model_mask``
-    on the wire so calls to models outside the harness's mask receive HTTP ``403 model_not_in_mask``.
+    Exogenous coordinate ``delta_tok_exo`` integrates only the episode's exogenous turn prompts
+    (invariant across harnesses and window ceilings), while all harness-generated tokens and
+    auxiliary calls remain strictly on the contravariant causal work vector ``v(H)``.
     """
     ep = workload.episode
     workspace_dir = workload.prepare_workspace()
@@ -66,18 +74,12 @@ def run_trial(
             try:
                 for sess in ep.sessions:
                     harness.reset_session(sess.session_id)
-                    session_gen_tokens = 0
+                    session_exo_tokens = 0
                     for turn in sess.turns:
                         proxy.set_coordinates(session_idx=sess.session_idx, turn_idx=turn.turn_idx)
-                        before_calls = len(proxy.records())
+                        session_exo_tokens += len(canonical_tokenize(turn.prompt))
                         reply = harness.send_turn(turn.prompt)
                         responses.append(reply)
-                        turn_calls = proxy.records()[before_calls:]
-                        session_gen_tokens += sum(
-                            c.tree_churn_tokens + c.output_tokens
-                            for c in turn_calls
-                            if not c.rejected and c.lane != "embed"
-                        )
                         if turn.checkpoint_id is not None:
                             ver = workload.verify_checkpoint(
                                 checkpoint_id=turn.checkpoint_id,
@@ -91,7 +93,7 @@ def run_trial(
                             )
                             delta_s = max(0, sess.session_idx - dep_s)
                             w = ep.window_ceiling_tokens
-                            delta_tau = (session_gen_tokens / w) if w > 0 else float(session_gen_tokens)
+                            delta_tau = (session_exo_tokens / w) if w > 0 else 0.0
                             checkpoints.append(
                                 CheckpointOutcome(
                                     checkpoint_id=turn.checkpoint_id,
@@ -101,6 +103,7 @@ def run_trial(
                                     score=ver.score,
                                     delta_s=delta_s,
                                     delta_tau=delta_tau,
+                                    delta_tok_exo=session_exo_tokens,
                                     detail=ver.detail,
                                 )
                             )
@@ -144,63 +147,74 @@ def _verify_wire_model_mask(trial: TrialResult) -> None:
 
 
 def memogs(candidate: TrialResult, baseline: TrialResult) -> bool:
-    """True iff ``candidate`` memogs ``baseline`` on identical ``(episode_id, W)``.
+    """True iff ``candidate`` strictly extends ``baseline`` on identical ``episode_id``.
 
-    Exact improper-subset lattice rule:
-      ``mask(X) <= mask(Y)`` AND ``score(X) > score(Y)`` AND no unmatched off-wire compute in ``X``.
+    Exact contravariant-input / covariant-output function variance:
+      ``Cap(X) <= Cap(Y)`` and ``score(X) >= score(Y)`` with at least one strict,
+    where ``Cap(H) = (model_mask(H), W_eff(H), off_wire(H))`` and ``W_eff(0) = +inf``.
     """
     if candidate.episode_id != baseline.episode_id:
         raise ValueError(
             f"Comparison requires identical episode_id: {candidate.episode_id!r} != {baseline.episode_id!r}"
         )
-    if candidate.window_ceiling_tokens != baseline.window_ceiling_tokens:
-        raise ValueError(
-            "Comparison requires identical window_ceiling_tokens: "
-            f"{candidate.window_ceiling_tokens} != {baseline.window_ceiling_tokens}"
-        )
     _verify_wire_model_mask(candidate)
     _verify_wire_model_mask(baseline)
-    if candidate.off_wire_compute and candidate.off_wire_compute != baseline.off_wire_compute:
-        return False
-    return (candidate.mask_set <= baseline.mask_set) and (candidate.score > baseline.score)
+    cap_le, cap_lt = compare_capability_inputs(
+        mask_x=candidate.mask_set,
+        window_x=candidate.window_ceiling_tokens,
+        off_wire_x=candidate.off_wire_compute,
+        mask_y=baseline.mask_set,
+        window_y=baseline.window_ceiling_tokens,
+        off_wire_y=baseline.off_wire_compute,
+    )
+    return is_strict_subtype(
+        in_le=cap_le,
+        in_lt=cap_lt,
+        out_x=candidate.score,
+        out_y=baseline.score,
+    )
 
 
 def best_score_for_mask(
     trials: Sequence[TrialResult],
     mask: Iterable[str],
+    *,
+    max_window: int = 0,
 ) -> Optional[TrialResult]:
-    """Return the highest-scoring trial whose ``model_mask`` is an improper subset of ``mask``.
+    """Return the winning trial runnable inside environment ``(mask, max_window)``.
 
-    Distributes every trial's score upward across all superset masks ``T >= mask(trial)`` on the
-    Boolean lattice ``(2^U, <=)``. Requires all trials to share ``(episode_id, W)``.
+    Distributes every trial's score upward to every environment ``(M', W')`` with
+    ``M <= M'`` and ``W_eff <= W'_eff`` (``max_window=0`` denotes unbounded ``+inf``).
+    Requires all trials to share identical ``episode_id``.
     """
     if not trials:
         return None
     ep_id = trials[0].episode_id
-    w = trials[0].window_ceiling_tokens
-    target = frozenset(mask)
+    target_mask = frozenset(mask)
+    target_w = effective_window(max_window)
     eligible: list[TrialResult] = []
     for t in trials:
-        if t.episode_id != ep_id or t.window_ceiling_tokens != w:
-            raise ValueError("All trials in a lattice query must share identical (episode_id, W)")
+        if t.episode_id != ep_id:
+            raise ValueError("All trials in a lattice query must share identical episode_id")
         _verify_wire_model_mask(t)
-        if t.mask_set <= target:
+        if t.mask_set <= target_mask and effective_window(t.window_ceiling_tokens) <= target_w:
             eligible.append(t)
     if not eligible:
         return None
-    # Highest score; tie-break by smaller model mask cardinality, then deterministic ID
-    return max(eligible, key=lambda t: (t.score, -len(t.mask_set), t.harness_id))
+    return max(
+        eligible,
+        key=lambda t: (t.score, -len(t.mask_set), -effective_window(t.window_ceiling_tokens), t.harness_id),
+    )
 
 
 def lattice_frontier(trials: Sequence[TrialResult]) -> tuple[TrialResult, ...]:
-    """Return all unmogged trials (maximal elements under the improper-subset memog partial order)."""
+    """Return all unmogged trials (maximal elements on the ``(M, W_eff, off_wire) -> score`` lattice)."""
     if not trials:
         return ()
     ep_id = trials[0].episode_id
-    w = trials[0].window_ceiling_tokens
     for t in trials:
-        if t.episode_id != ep_id or t.window_ceiling_tokens != w:
-            raise ValueError("All trials in lattice_frontier must share identical (episode_id, W)")
+        if t.episode_id != ep_id:
+            raise ValueError("All trials in lattice_frontier must share identical episode_id")
         _verify_wire_model_mask(t)
     out: list[TrialResult] = []
     for i, t in enumerate(trials):
@@ -221,32 +235,17 @@ def compare_harnesses(
     lam: float = 0.1,
     model_scales: Optional[Mapping[str, float]] = None,
 ) -> ComparisonResult:
-    """Compare harness ``candidate`` (X) against ``baseline`` (Y) on identical ``(episode_id, W)``.
-
-    Evaluates the exact improper-subset lattice relation:
-      - ``candidate_memogs_baseline`` iff ``mask(X) <= mask(Y)`` and ``score(X) > score(Y)``
-        (with no unmatched off-wire compute in ``X``)
-      - ``baseline_memogs_candidate`` iff ``mask(Y) <= mask(X)`` and ``score(Y) > score(X)``
-        (with no unmatched off-wire compute in ``Y``)
-      - ``tie`` iff ``mask(X) == mask(Y)`` and ``score(X) == score(Y)``
-      - ``incomparable`` otherwise (disjoint masks, or higher score obtained with models outside
-        the other harness's mask)
-    """
+    """Compare harness ``candidate`` (X) against ``baseline`` (Y) on identical ``episode_id``."""
     if candidate.episode_id != baseline.episode_id:
         raise ValueError(
             f"Comparison requires identical episode_id: {candidate.episode_id!r} != {baseline.episode_id!r}"
-        )
-    if candidate.window_ceiling_tokens != baseline.window_ceiling_tokens:
-        raise ValueError(
-            "Comparison requires identical window_ceiling_tokens: "
-            f"{candidate.window_ceiling_tokens} != {baseline.window_ceiling_tokens}"
         )
 
     _verify_wire_model_mask(candidate)
     _verify_wire_model_mask(baseline)
     if stateless is not None:
-        if stateless.episode_id != baseline.episode_id or stateless.window_ceiling_tokens != baseline.window_ceiling_tokens:
-            raise ValueError("stateless trial must match (episode_id, window_ceiling_tokens)")
+        if stateless.episode_id != baseline.episode_id:
+            raise ValueError("stateless trial must match episode_id")
         _verify_wire_model_mask(stateless)
 
     x_s = candidate.score
@@ -254,19 +253,47 @@ def compare_harnesses(
     st_s = stateless.score if stateless is not None else None
     diff = x_s - y_s
 
-    x_sub_y = candidate.mask_set <= baseline.mask_set
-    y_sub_x = baseline.mask_set <= candidate.mask_set
-    x_mog_y = memogs(candidate, baseline)
-    y_mog_x = memogs(baseline, candidate)
+    x_cap_le_y, x_cap_lt_y = compare_capability_inputs(
+        mask_x=candidate.mask_set,
+        window_x=candidate.window_ceiling_tokens,
+        off_wire_x=candidate.off_wire_compute,
+        mask_y=baseline.mask_set,
+        window_y=baseline.window_ceiling_tokens,
+        off_wire_y=baseline.off_wire_compute,
+    )
+    y_cap_le_x, y_cap_lt_x = compare_capability_inputs(
+        mask_x=baseline.mask_set,
+        window_x=baseline.window_ceiling_tokens,
+        off_wire_x=baseline.off_wire_compute,
+        mask_y=candidate.mask_set,
+        window_y=candidate.window_ceiling_tokens,
+        off_wire_y=candidate.off_wire_compute,
+    )
+    x_mog_y = is_strict_subtype(in_le=x_cap_le_y, in_lt=x_cap_lt_y, out_x=x_s, out_y=y_s)
+    y_mog_x = is_strict_subtype(in_le=y_cap_le_x, in_lt=y_cap_lt_x, out_x=y_s, out_y=x_s)
 
     if x_mog_y:
         verdict = "candidate_memogs"
     elif y_mog_x:
         verdict = "baseline_memogs"
-    elif candidate.mask_set == baseline.mask_set and diff == 0.0:
+    elif x_cap_le_y and y_cap_le_x and diff == 0.0:
         verdict = "tie"
     else:
         verdict = "incomparable"
+
+    # Unconfounded memory lift: candidate used <= stateless capabilities (Cap(X) <= Cap(stateless)).
+    mem_lift: Optional[float] = None
+    if stateless is not None and st_s is not None:
+        cand_le_st, _ = compare_capability_inputs(
+            mask_x=candidate.mask_set,
+            window_x=candidate.window_ceiling_tokens,
+            off_wire_x=candidate.off_wire_compute,
+            mask_y=stateless.mask_set,
+            window_y=stateless.window_ceiling_tokens,
+            off_wire_y=stateless.off_wire_compute,
+        )
+        if cand_le_st:
+            mem_lift = x_s - st_s
 
     def _ratio(num: int, den: int) -> float:
         if den == 0:
@@ -295,6 +322,8 @@ def compare_harnesses(
         baseline.work,
         candidate_mask=candidate.mask_set,
         baseline_mask=baseline.mask_set,
+        candidate_window=candidate.window_ceiling_tokens,
+        baseline_window=baseline.window_ceiling_tokens,
         candidate_off_wire=candidate.off_wire_compute,
         baseline_off_wire=baseline.off_wire_compute,
     )
@@ -313,19 +342,20 @@ def compare_harnesses(
         baseline_id=baseline.harness_id,
         candidate_mask=candidate.model_mask,
         baseline_mask=baseline.model_mask,
+        candidate_window=candidate.window_ceiling_tokens,
+        baseline_window=baseline.window_ceiling_tokens,
         episode_id=baseline.episode_id,
         workload=baseline.workload,
-        window_ceiling_tokens=baseline.window_ceiling_tokens,
         candidate_score=x_s,
         baseline_score=y_s,
         stateless_score=st_s,
         score_diff=diff,
-        candidate_subset_of_baseline=x_sub_y,
-        baseline_subset_of_candidate=y_sub_x,
+        candidate_cap_le_baseline=x_cap_le_y,
+        baseline_cap_le_candidate=y_cap_le_x,
         candidate_memogs_baseline=x_mog_y,
         baseline_memogs_candidate=y_mog_x,
         verdict=verdict,
-        memory_lift=(x_s - st_s) if (st_s is not None and stateless is not None and stateless.mask_set <= candidate.mask_set) else None,
+        memory_lift=mem_lift,
         by_model_ratios=by_model_ratios,
         strict_pareto_dominates=pareto,
         regimes=regimes,
