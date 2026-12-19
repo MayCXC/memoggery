@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from .causal_work import effective_window
-from .harness import Harness, HermesHarness, StatelessControlHarness
+from .harness import Harness, StatelessControlHarness
 from .proxy import WireMeteringProxy
 from .runner import compare_harnesses, estimate_decay_surface, lattice_frontier, run_trial
 from .types import CallRecord, CausalWork, CheckpointOutcome, ModelWork, TrialResult
@@ -90,25 +90,12 @@ def resolve_harness(
     extra_models: Sequence[str] = (),
     options: dict[str, Any] | None = None,
 ) -> Harness:
-    """Instantiate a built-in harness adapter (``stateless``, ``hermes``) or ``module:factory`` callable."""
+    """Instantiate built-in ``stateless`` control or a ``module:factory`` harness adapter."""
     opts = dict(options or {})
     if spec == "stateless":
         return StatelessControlHarness(
             harness_id=harness_id,
             model_id=model_id,
-            **opts,
-        )
-    if spec == "hermes":
-        raw_plugins = opts.pop("plugin_dir", ())
-        if isinstance(raw_plugins, (str, Path)):
-            plugin_dirs = (Path(raw_plugins),)
-        else:
-            plugin_dirs = tuple(Path(p) for p in raw_plugins)
-        return HermesHarness(
-            harness_id=harness_id,
-            model_id=model_id,
-            extra_models=extra_models,
-            plugin_dirs=plugin_dirs,
             **opts,
         )
     if ":" in spec:
@@ -120,7 +107,7 @@ def resolve_harness(
             extra_models=tuple(extra_models),
             **opts,
         )
-    raise ValueError(f"Unknown harness spec {spec!r}; use 'stateless', 'hermes', or 'module:factory'")
+    raise ValueError(f"Unknown harness spec {spec!r}; use 'stateless' or 'module:factory'")
 
 
 def format_comparison_text(
@@ -276,7 +263,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="command", required=True)
 
     sp_run = sub.add_parser("run", help="Run one harness on a workload and save a trial JSON")
-    sp_run.add_argument("--harness", required=True, help="Adapter name ('stateless', 'hermes') or 'module:factory'")
+    sp_run.add_argument("--harness", required=True, help="Adapter spec: 'stateless' or 'module:factory'")
     sp_run.add_argument("--harness-id", default=None, help="Label recorded in the trial JSON")
     sp_run.add_argument("--harness-opt", action="append", default=[], help="Adapter option KEY=VALUE (repeatable)")
     sp_run.add_argument("--upstream", required=True, help="Upstream inference API base URL")

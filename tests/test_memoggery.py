@@ -15,7 +15,6 @@ import pytest
 from memoggery import (
     CallRecord,
     CheckpointOutcome,
-    HermesHarness,
     PartitionedPrefixTracker,
     PrefixTrieTracker,
     RepoChainWorkload,
@@ -213,11 +212,26 @@ def test_product_space_pareto_dominance_and_partial_order_axioms() -> None:
     assert strictly_subtypes(t_cand, t_worse, include_work=True) is True
 
 
+def _factory_for_test(*, harness_id: str, model_id: str, extra_models: tuple[str, ...] = (), remember: bool = True) -> _LedgerMockHarness:
+    return _LedgerMockHarness(
+        harness_id=harness_id,
+        model_id=model_id,
+        extra_models=extra_models,
+        remember_policy=remember,
+    )
+
+
 def test_generic_cli_harness_resolver() -> None:
     st = resolve_harness("stateless", harness_id="st0", model_id="m1")
     assert isinstance(st, StatelessControlHarness) and st.model_mask == frozenset({"m1"})
-    hm = resolve_harness("hermes", harness_id="h0", model_id="m1", extra_models=("m2",))
-    assert isinstance(hm, HermesHarness) and hm.model_mask == frozenset({"m1", "m2"})
+    custom = resolve_harness(
+        f"{__name__}:_factory_for_test",
+        harness_id="c0",
+        model_id="m1",
+        extra_models=("m2",),
+        options={"remember": True},
+    )
+    assert custom.harness_id == "c0" and custom.model_mask == frozenset({"m1", "m2"})
 
 
 def test_wire_proxy_enforces_model_mask_per_model_tries_embed_and_ceiling() -> None:
@@ -567,55 +581,6 @@ def test_dyadic_schedule() -> None:
     assert dyadic_schedule(0) == (0,)
     assert dyadic_schedule(8) == (0, 1, 2, 4, 8)
     assert dyadic_schedule(10) == (0, 1, 2, 4, 8, 10)
-
-
-def test_hermes_harness_isolated_home_and_model_mask(tmp_path: Path) -> None:
-    fake_plugin = tmp_path / "mem_plugin"
-    fake_plugin.mkdir()
-    (fake_plugin / "plugin.yaml").write_text("name: mem_plugin\n", encoding="utf-8")
-    (fake_plugin / ".git").mkdir()
-    (fake_plugin / ".git" / "config").write_text("secret", encoding="utf-8")
-
-    base = HermesHarness(harness_id="harness_y", model_id="openai/gpt-5.4-mini")
-    cand = HermesHarness(
-        harness_id="harness_x",
-        model_id="openai/gpt-5.4-mini",
-        extra_models={"openai/gpt-5.4-nano"},
-        memory_provider="mem_plugin",
-        context_engine="mem_plugin",
-        plugin_dirs=(fake_plugin,),
-    )
-    assert base.model_mask == frozenset({"openai/gpt-5.4-mini"})
-    assert cand.model_mask == frozenset({"openai/gpt-5.4-mini", "openai/gpt-5.4-nano"})
-
-    ws = tmp_path / "ws"
-    ws.mkdir()
-    base.start_episode(workspace_dir=ws, proxy_base_url="http://127.0.0.1:9999", window_ceiling_tokens=8192)
-    cand.start_episode(workspace_dir=ws, proxy_base_url="http://127.0.0.1:9999", window_ceiling_tokens=8192)
-    try:
-        assert base.hermes_home is not None and cand.hermes_home is not None
-        b_cfg = json.loads((base.hermes_home / "config.yaml").read_text(encoding="utf-8"))
-        c_cfg = json.loads((cand.hermes_home / "config.yaml").read_text(encoding="utf-8"))
-
-        assert b_cfg["model"]["base_url"] == "http://127.0.0.1:9999/v1"
-        assert b_cfg["model"]["context_length"] == 64000
-        assert b_cfg["compression"]["threshold"] == pytest.approx((0.80 * 8192) / 64000, abs=1e-4)
-        assert "memory" not in b_cfg and "context" not in b_cfg
-
-        assert c_cfg["memory"]["provider"] == "mem_plugin"
-        assert c_cfg["context"]["engine"] == "mem_plugin"
-        assert (cand.hermes_home / "plugins" / "mem_plugin" / "plugin.yaml").exists()
-        assert not (cand.hermes_home / "plugins" / "mem_plugin" / ".git").exists()
-
-        cand.reset_session("s0_policy")
-        cmd = cand.build_turn_command()
-        assert cmd[:4] == ["hermes", "chat", "--query-file", "-"]
-        assert "--continue" in cmd and "s0_policy" in cmd and "--create-if-missing" in cmd
-        assert "--provider" not in cmd and "--base-url" not in cmd
-        assert "--yolo" in cmd and "--no-restore-cwd" in cmd
-    finally:
-        base.finish_episode()
-        cand.finish_episode()
 
 
 def test_wire_proxy_sse_streaming_openai_and_anthropic() -> None:

@@ -12,7 +12,7 @@ from .causal_work import (
     subtypes,
     work_le,
 )
-from .harness import Harness, HermesHarness, StatelessControlHarness
+from .harness import Harness, StatelessControlHarness
 from .proxy import WireMeteringProxy, canonicalize_request_prefix, is_inference_path
 from .runner import (
     best_score_for_mask,
@@ -53,7 +53,6 @@ __all__ = [
     "DeterministicTaskWorkload",
     "EpisodeSpec",
     "Harness",
-    "HermesHarness",
     "ModelWork",
     "PartitionedPrefixTracker",
     "PrefixTrieTracker",
