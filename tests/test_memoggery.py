@@ -33,7 +33,6 @@ from memoggery import (
     estimate_decay_surface,
     lattice_frontier,
     memogs,
-    project_regimes,
     run_trial,
     strictly_pareto_dominates,
 )
@@ -175,7 +174,7 @@ def test_partitioned_prefix_tracker_isolates_models() -> None:
     assert tracker.observe("model-A", p2) == (len(p1), len(p1))
 
 
-def test_product_space_pareto_dominance_and_symmetric_regimes() -> None:
+def test_product_space_pareto_dominance() -> None:
     base_work = aggregate_causal_work(
         [
             CallRecord(0, 0, 0, "m1", "gen", 1000, 0, 0, 100),
@@ -202,50 +201,6 @@ def test_product_space_pareto_dominance_and_symmetric_regimes() -> None:
     )
     assert extra_work.v_read < base_work.v_read
     assert strictly_pareto_dominates(0.95, 0.50, extra_work, base_work) is False
-
-    uncal = project_regimes(
-        candidate_score=0.95,
-        baseline_score=0.50,
-        candidate_work=extra_work,
-        baseline_work=base_work,
-    )
-    assert all(r.ratio is None and r.uncalibrated_models == ("m1", "m2") for r in uncal)
-
-    cal_1 = {
-        r.regime: r
-        for r in project_regimes(
-            candidate_score=0.95,
-            baseline_score=0.50,
-            candidate_work=extra_work,
-            baseline_work=base_work,
-            model_scales={"m1": 1.0, "m2": 0.1},
-        )
-    }
-    cal_10 = {
-        r.regime: r
-        for r in project_regimes(
-            candidate_score=0.95,
-            baseline_score=0.50,
-            candidate_work=extra_work,
-            baseline_work=base_work,
-            model_scales={"m1": 10.0, "m2": 1.0},
-        )
-    }
-    for reg in ("stateless", "prefix_kv", "write_kv", "ssm_linear"):
-        assert cal_1[reg].ratio == pytest.approx(cal_10[reg].ratio)
-
-    single = {
-        r.regime: r
-        for r in project_regimes(
-            candidate_score=0.90,
-            baseline_score=0.50,
-            candidate_work=cand_work,
-            baseline_work=base_work,
-        )
-    }
-    assert single["stateless"].ratio == pytest.approx(1.0)
-    assert single["prefix_kv"].ratio is not None and single["prefix_kv"].ratio < 1.0
-    assert single["write_kv"].ratio is not None and single["write_kv"].ratio < single["prefix_kv"].ratio
 
 
 def test_wire_proxy_enforces_model_mask_per_model_tries_embed_and_ceiling() -> None:
@@ -570,12 +525,25 @@ def test_estimate_decay_surface_exact_bilinear_recovery() -> None:
                 )
             )
     surf = estimate_decay_surface(harness_id="test_h", checkpoints=cps, tolerance=0.05)
+    assert surf.n_points == 12
     assert surf.score_origin == pytest.approx(0.95, abs=1e-6)
     assert surf.slope_delta_s == pytest.approx(-0.12, abs=1e-6)
     assert surf.slope_delta_tau == pytest.approx(-0.08, abs=1e-6)
     assert surf.interaction_curvature == pytest.approx(-0.04, abs=1e-6)
     assert surf.capacity_s_star == 0
     assert surf.capacity_tau_star == pytest.approx(0.0)
+
+    # Underdetermined 1D sweep (only Delta_s varies, constant Delta_tau):
+    # slope_delta_s IS identified, while slope_delta_tau and interaction MUST be None (never fabricated 0.0)!
+    one_d = [
+        CheckpointOutcome("c0", 0, 0, True, 1.0, delta_s=0, delta_tau=0.05),
+        CheckpointOutcome("c3", 3, 0, False, 0.5, delta_s=3, delta_tau=0.05),
+    ]
+    surf_1d = estimate_decay_surface(harness_id="one_d", checkpoints=one_d, tolerance=0.05)
+    assert surf_1d.score_origin == pytest.approx(1.0, abs=1e-6)
+    assert surf_1d.slope_delta_s == pytest.approx(-0.25, abs=1e-6)
+    assert surf_1d.slope_delta_tau is None
+    assert surf_1d.interaction_curvature is None
 
 
 def test_dyadic_schedule() -> None:

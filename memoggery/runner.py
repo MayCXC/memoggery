@@ -1,4 +1,4 @@
-"""2D episode runner, harness comparison, lattice frontier, and score-decay estimation."""
+"""2D episode runner, harness comparison, lattice frontier, and sweep decay estimation."""
 
 from __future__ import annotations
 
@@ -10,7 +10,6 @@ from .causal_work import (
     compare_capability_inputs,
     effective_window,
     is_strict_subtype,
-    project_regimes,
     strictly_pareto_dominates,
 )
 from .harness import Harness
@@ -179,12 +178,7 @@ def best_score_for_mask(
     *,
     max_window: int = 0,
 ) -> Optional[TrialResult]:
-    """Return the winning trial runnable inside environment ``(mask, max_window)``.
-
-    Distributes every trial's score upward to every environment ``(M', W')`` with
-    ``M <= M'`` and ``W_eff <= W'_eff`` (``max_window=0`` denotes unbounded ``+inf``).
-    Requires all trials to share identical ``episode_id``.
-    """
+    """Return the winning trial runnable inside environment ``(mask, max_window)``."""
     if not trials:
         return None
     ep_id = trials[0].episode_id
@@ -206,7 +200,7 @@ def best_score_for_mask(
 
 
 def lattice_frontier(trials: Sequence[TrialResult]) -> tuple[TrialResult, ...]:
-    """Return all unmogged trials (maximal elements on the ``(M, W_eff, off_wire) -> score`` lattice)."""
+    """Return all unmogged trials on the same ``episode_id``."""
     if not trials:
         return ()
     ep_id = trials[0].episode_id
@@ -230,8 +224,6 @@ def compare_harnesses(
     candidate: TrialResult,
     baseline: TrialResult,
     stateless: Optional[TrialResult] = None,
-    lam: float = 0.1,
-    model_scales: Optional[Mapping[str, float]] = None,
 ) -> ComparisonResult:
     """Compare harness ``candidate`` (X) against ``baseline`` (Y) on identical ``episode_id``."""
     if candidate.episode_id != baseline.episode_id:
@@ -279,7 +271,6 @@ def compare_harnesses(
     else:
         verdict = "incomparable"
 
-    # Unconfounded memory lift: candidate used <= stateless capabilities (Cap(X) <= Cap(stateless)).
     mem_lift: Optional[float] = None
     if stateless is not None and st_s is not None:
         cand_le_st, _ = compare_capability_inputs(
@@ -325,15 +316,6 @@ def compare_harnesses(
         candidate_off_wire=candidate.off_wire_compute,
         baseline_off_wire=baseline.off_wire_compute,
     )
-    regimes = project_regimes(
-        candidate_score=x_s,
-        baseline_score=y_s,
-        candidate_work=candidate.work,
-        baseline_work=baseline.work,
-        lam=lam,
-        model_scales=model_scales,
-        off_wire_unaccounted=off_wire_unaccounted,
-    )
 
     return ComparisonResult(
         candidate_id=candidate.harness_id,
@@ -356,7 +338,6 @@ def compare_harnesses(
         memory_lift=mem_lift,
         by_model_ratios=by_model_ratios,
         strict_pareto_dominates=pareto,
-        regimes=regimes,
         off_wire_unaccounted=off_wire_unaccounted,
     )
 
@@ -366,58 +347,89 @@ def estimate_decay_surface(
     harness_id: str,
     checkpoints: Sequence[CheckpointOutcome],
     tolerance: float = 0.05,
-    ridge: float = 1e-9,
 ) -> DecaySurface:
-    """Fit ``score(u, v) = b0 + b1*u + b2*v + b3*u*v`` over ``u = log2(1 + Delta_s)``, ``v = log2(1 + Delta_tau)``."""
+    """Fit identifiable terms of ``score(u, v) = b0 + b1*u + b2*v + b3*u*v`` over a multi-point sweep.
+
+    Uses exact full-rank normal equations (zero ridge regularization): only basis terms whose
+    design submatrix is full rank are fitted; unidentified slopes/interactions return ``None``.
+    """
     if not checkpoints:
         return DecaySurface(
             harness_id=harness_id,
-            score_origin=0.0,
-            slope_delta_s=0.0,
-            slope_delta_tau=0.0,
-            interaction_curvature=0.0,
+            n_points=0,
+            score_origin=None,
+            slope_delta_s=None,
+            slope_delta_tau=None,
+            interaction_curvature=None,
             capacity_s_star=None,
             capacity_tau_star=None,
             tolerance=tolerance,
         )
 
-    xtx = [[0.0] * 4 for _ in range(4)]
-    xty = [0.0] * 4
-    for cp in checkpoints:
-        u = math.log2(1.0 + max(0.0, float(cp.delta_s)))
-        v = math.log2(1.0 + max(0.0, float(cp.delta_tau)))
-        phi = (1.0, u, v, u * v)
-        y = cp.score
-        for i in range(4):
-            xty[i] += phi[i] * y
-            for j in range(4):
-                xtx[i][j] += phi[i] * phi[j]
-    for i in (1, 2, 3):
-        xtx[i][i] += ridge
+    pts = [
+        (
+            math.log2(1.0 + max(0.0, float(cp.delta_s))),
+            math.log2(1.0 + max(0.0, float(cp.delta_tau))),
+            float(cp.score),
+        )
+        for cp in checkpoints
+    ]
+    distinct_u = len({round(u, 12) for u, _, _ in pts})
+    distinct_v = len({round(v, 12) for _, v, _ in pts})
+    distinct_uv = len({(round(u, 12), round(v, 12)) for u, v, _ in pts})
 
-    beta = _solve_linear_system(xtx, xty)
+    # Choose the maximal identifiable model hierarchy: full bilinear -> additive -> 1D -> constant.
+    candidates_cols: list[tuple[int, ...]] = []
+    if distinct_u >= 2 and distinct_v >= 2 and distinct_uv >= 4:
+        candidates_cols.append((0, 1, 2, 3))
+    if distinct_u >= 2 and distinct_v >= 2 and distinct_uv >= 3:
+        candidates_cols.append((0, 1, 2))
+    if distinct_u >= 2:
+        candidates_cols.append((0, 1))
+    if distinct_v >= 2:
+        candidates_cols.append((0, 2))
+    candidates_cols.append((0,))
+
+    fitted: dict[int, float] = {}
+    for cols in candidates_cols:
+        k = len(cols)
+        xtx = [[0.0] * k for _ in range(k)]
+        xty = [0.0] * k
+        for u, v, y in pts:
+            full = (1.0, u, v, u * v)
+            phi = [full[c] for c in cols]
+            for i in range(k):
+                xty[i] += phi[i] * y
+                for j in range(k):
+                    xtx[i][j] += phi[i] * phi[j]
+        sol = _solve_full_rank(xtx, xty)
+        if sol is not None:
+            fitted = {c: sol[i] for i, c in enumerate(cols)}
+            break
 
     within_s = [cp.delta_s for cp in checkpoints if cp.loss <= tolerance + 1e-12]
     within_tau = [cp.delta_tau for cp in checkpoints if cp.loss <= tolerance + 1e-12]
     return DecaySurface(
         harness_id=harness_id,
-        score_origin=beta[0],
-        slope_delta_s=beta[1],
-        slope_delta_tau=beta[2],
-        interaction_curvature=beta[3],
+        n_points=len(checkpoints),
+        score_origin=fitted.get(0),
+        slope_delta_s=fitted.get(1),
+        slope_delta_tau=fitted.get(2),
+        interaction_curvature=fitted.get(3),
         capacity_s_star=max(within_s) if within_s else None,
         capacity_tau_star=max(within_tau) if within_tau else None,
         tolerance=tolerance,
     )
 
 
-def _solve_linear_system(a: list[list[float]], b: list[float]) -> list[float]:
+def _solve_full_rank(a: list[list[float]], b: list[float]) -> Optional[list[float]]:
+    """Exact Gaussian elimination with partial pivoting; returns ``None`` if singular."""
     n = len(b)
     mat = [row[:] + [b[i]] for i, row in enumerate(a)]
     for col in range(n):
         pivot = max(range(col, n), key=lambda r: abs(mat[r][col]))
-        if abs(mat[pivot][col]) < 1e-15:
-            continue
+        if abs(mat[pivot][col]) < 1e-12:
+            return None
         mat[col], mat[pivot] = mat[pivot], mat[col]
         div = mat[col][col]
         for j in range(col, n + 1):

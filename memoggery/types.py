@@ -193,18 +193,6 @@ class TrialResult:
 
 
 @dataclass(frozen=True)
-class RegimeProjection:
-    """Scale-weighted work ratio ``Phi_A(X) / Phi_A(Y)`` under physical regime ``A``."""
-
-    regime: str
-    baseline_cost: Optional[float]
-    candidate_cost: Optional[float]
-    ratio: Optional[float]
-    net_gain: Optional[float]  # [score(X) - score(Y)] - lambda * [ratio - 1.0]
-    uncalibrated_models: tuple[str, ...] = ()
-
-
-@dataclass(frozen=True)
 class ComparisonResult:
     """Comparison of harness ``X`` (candidate) against ``Y`` (baseline) on identical ``episode_id``."""
 
@@ -220,27 +208,31 @@ class ComparisonResult:
     baseline_score: float
     stateless_score: Optional[float]
     score_diff: float  # score(X) - score(Y)
-    candidate_cap_le_baseline: bool  # Cap(X) <= Cap(Y)
-    baseline_cap_le_candidate: bool  # Cap(Y) <= Cap(X)
-    candidate_memogs_baseline: bool  # X strictly extends Y under Cap -> score
-    baseline_memogs_candidate: bool  # Y strictly extends X under Cap -> score
+    candidate_cap_le_baseline: bool  # Spec(X) <= Spec(Y)
+    baseline_cap_le_candidate: bool  # Spec(Y) <= Spec(X)
+    candidate_memogs_baseline: bool  # X memogs Y
+    baseline_memogs_candidate: bool  # Y memogs X
     verdict: str  # "candidate_memogs" | "baseline_memogs" | "tie" | "incomparable"
-    memory_lift: Optional[float]  # score(X) - score(stateless) when Cap(X) <= Cap(stateless)
+    memory_lift: Optional[float]  # score(X) - score(stateless) when Spec(X) <= Spec(stateless)
     by_model_ratios: Mapping[str, Mapping[str, float]]
-    strict_pareto_dominates: bool  # X strictly extends Y under (Cap, v) -> score
-    regimes: tuple[RegimeProjection, ...]
+    strict_pareto_dominates: bool  # (Spec(X), v(X)) <= (Spec(Y), v(Y)) and score(X) >= score(Y), >=1 strict
     off_wire_unaccounted: bool = False
 
 
 @dataclass(frozen=True)
 class DecaySurface:
-    """Fitted 2D score-decay surface over ``(log2(1 + Delta_s), log2(1 + Delta_tau))``."""
+    """Identifiable 2D score-decay fit over ``(log2(1 + Delta_s), log2(1 + Delta_tau))``.
+
+    Any slope or interaction term whose axis is not identified by the observed checkpoint grid
+    is ``None`` rather than estimated from a rank-deficient matrix.
+    """
 
     harness_id: str
-    score_origin: float
-    slope_delta_s: float
-    slope_delta_tau: float
-    interaction_curvature: float
+    n_points: int
+    score_origin: Optional[float]
+    slope_delta_s: Optional[float]
+    slope_delta_tau: Optional[float]
+    interaction_curvature: Optional[float]
     capacity_s_star: Optional[int]
     capacity_tau_star: Optional[float]
     tolerance: float

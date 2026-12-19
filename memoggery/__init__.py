@@ -1,7 +1,6 @@
 """memoggery — evaluation and comparison of agent memory harnesses."""
 
 from .causal_work import (
-    DEFAULT_REGIMES,
     PartitionedPrefixTracker,
     PrefixTrieTracker,
     aggregate_causal_work,
@@ -11,8 +10,6 @@ from .causal_work import (
     effective_window,
     is_strict_subtype,
     longest_common_prefix_len,
-    model_regime_cost,
-    project_regimes,
     strictly_pareto_dominates,
 )
 from .harness import Harness, HermesHarness, StatelessControlHarness
@@ -34,7 +31,6 @@ from .types import (
     DecaySurface,
     EpisodeSpec,
     ModelWork,
-    RegimeProjection,
     SessionSpec,
     TrialResult,
     TurnSpec,
@@ -53,7 +49,6 @@ __all__ = [
     "CausalWork",
     "CheckpointOutcome",
     "ComparisonResult",
-    "DEFAULT_REGIMES",
     "DecaySurface",
     "DeterministicTaskWorkload",
     "EpisodeSpec",
@@ -63,7 +58,6 @@ __all__ = [
     "PartitionedPrefixTracker",
     "PrefixTrieTracker",
     "PytestCheckpoint",
-    "RegimeProjection",
     "RepoChainWorkload",
     "SessionSpec",
     "StatelessControlHarness",
@@ -88,8 +82,6 @@ __all__ = [
     "lattice_frontier",
     "longest_common_prefix_len",
     "memogs",
-    "model_regime_cost",
-    "project_regimes",
     "run_trial",
     "strictly_pareto_dominates",
 ]

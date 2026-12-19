@@ -9,7 +9,7 @@ import signal
 import sys
 import time
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Sequence
 
 from .causal_work import effective_window
 from .harness import HermesHarness
@@ -47,16 +47,6 @@ def trial_from_dict(data: dict[str, Any]) -> TrialResult:
     )
 
 
-def _parse_model_scales(items: Sequence[str] | None) -> dict[str, float]:
-    out: dict[str, float] = {}
-    for item in items or ():
-        if "=" not in item:
-            raise ValueError(f"Expected MODEL=SCALE for --model-scale, got {item!r}")
-        model_id, raw_val = item.split("=", 1)
-        out[model_id.strip()] = float(raw_val.strip())
-    return out
-
-
 def _fmt_mask(mask: Sequence[str]) -> str:
     return "{" + ", ".join(mask) + "}"
 
@@ -65,23 +55,23 @@ def _fmt_w(w: int) -> str:
     return "inf" if int(w) <= 0 else str(int(w))
 
 
+def _fmt_opt_float(val: float | None, *, signed: bool = True) -> str:
+    if val is None:
+        return "n/a"
+    return f"{val:+.4f}" if signed else f"{val:.4f}"
+
+
 def format_comparison_text(
     *,
     candidate: TrialResult,
     baseline: TrialResult,
     stateless: TrialResult | None = None,
-    lam: float = 0.1,
-    model_scales: Mapping[str, float] | None = None,
 ) -> str:
     cmp = compare_harnesses(
         candidate=candidate,
         baseline=baseline,
         stateless=stateless,
-        lam=lam,
-        model_scales=model_scales,
     )
-    s_cand = estimate_decay_surface(harness_id=candidate.harness_id, checkpoints=candidate.checkpoints)
-    s_base = estimate_decay_surface(harness_id=baseline.harness_id, checkpoints=baseline.checkpoints)
 
     if cmp.verdict == "candidate_memogs":
         verdict = f"{cmp.candidate_id} memogs {cmp.baseline_id} ({cmp.score_diff:+.4f})"
@@ -106,7 +96,7 @@ def format_comparison_text(
         lift_str = f"  memory_lift={cmp.memory_lift:+.4f}" if cmp.memory_lift is not None else "  memory_lift=uncomparable"
         lines.append(f"  {'stateless':<18} score={cmp.stateless_score:.4f}{lift_str}")
     if cmp.off_wire_unaccounted:
-        lines.append("  off-wire compute declared: scalarized regime ratios withheld")
+        lines.append("  off-wire compute declared")
 
     lines.append("  wire work by model (X vs Y):")
     for m, ratios in cmp.by_model_ratios.items():
@@ -118,25 +108,6 @@ def format_comparison_text(
             f"vs Y=(read={ym.v_read}, churn={ym.v_churn}, gen={ym.v_gen}, M={ym.call_count}, reuse={ym.prefix_reuse_ratio:.3f}) | {ratio_str}"
         )
 
-    lines.append(f"  regimes (lambda={lam}):")
-    for reg in cmp.regimes:
-        if reg.ratio is None or reg.net_gain is None:
-            why = (
-                f"uncalibrated_models={list(reg.uncalibrated_models)}"
-                if reg.uncalibrated_models
-                else "off_wire_compute_declared"
-            )
-            lines.append(f"    {reg.regime:<12} uncalibrated ({why})")
-        else:
-            lines.append(
-                f"    {reg.regime:<12} work_ratio={reg.ratio:.3f}x  net_gain={reg.net_gain:+.4f}"
-            )
-    lines.append(
-        f"  decay ({s_cand.harness_id}): s0={s_cand.score_origin:.3f}  dS/dlog2(1+Ds)={s_cand.slope_delta_s:+.4f}  dS/dlog2(1+Dtau)={s_cand.slope_delta_tau:+.4f}  s*={s_cand.capacity_s_star}"
-    )
-    lines.append(
-        f"  decay ({s_base.harness_id}): s0={s_base.score_origin:.3f}  dS/dlog2(1+Ds)={s_base.slope_delta_s:+.4f}  dS/dlog2(1+Dtau)={s_base.slope_delta_tau:+.4f}  s*={s_base.capacity_s_star}"
-    )
     return "\n".join(lines)
 
 
@@ -177,16 +148,7 @@ def _cmd_compare(args: argparse.Namespace) -> int:
         if args.stateless
         else None
     )
-    scales = _parse_model_scales(args.model_scale)
-    print(
-        format_comparison_text(
-            candidate=cand,
-            baseline=base,
-            stateless=stateless,
-            lam=args.lam,
-            model_scales=scales,
-        )
-    )
+    print(format_comparison_text(candidate=cand, baseline=base, stateless=stateless))
     return 0
 
 
@@ -196,6 +158,24 @@ def _cmd_frontier(args: argparse.Namespace) -> int:
     print(f"memog frontier ({len(front)}/{len(trials)} unmogged):")
     for t in sorted(front, key=lambda r: (len(r.model_mask), effective_window(r.window_ceiling_tokens), -r.score, r.harness_id)):
         print(f"  {t.harness_id:<20} score={t.score:.4f}  mask={_fmt_mask(t.model_mask)}  W={_fmt_w(t.window_ceiling_tokens)}")
+    return 0
+
+
+def _cmd_decay(args: argparse.Namespace) -> int:
+    trials = [trial_from_dict(json.loads(Path(p).read_text(encoding="utf-8"))) for p in args.trials]
+    by_harness: dict[str, list[CheckpointOutcome]] = {}
+    for t in trials:
+        by_harness.setdefault(t.harness_id, []).extend(t.checkpoints)
+    for hid, cps in sorted(by_harness.items()):
+        s = estimate_decay_surface(harness_id=hid, checkpoints=cps, tolerance=args.tolerance)
+        print(
+            f"memog decay | {hid} (n={s.n_points}): "
+            f"s0={_fmt_opt_float(s.score_origin, signed=False)}  "
+            f"dS/dlog2(1+Ds)={_fmt_opt_float(s.slope_delta_s)}  "
+            f"dS/dlog2(1+Dtau)={_fmt_opt_float(s.slope_delta_tau)}  "
+            f"c={_fmt_opt_float(s.interaction_curvature)}  "
+            f"s*={s.capacity_s_star}  tau*={s.capacity_tau_star}"
+        )
     return 0
 
 
@@ -230,8 +210,7 @@ def _cmd_run_hermes_pair(args: argparse.Namespace) -> int:
         (out_dir / "baseline.json").write_text(json.dumps(trial_to_dict(base_res), indent=2) + "\n", encoding="utf-8")
         (out_dir / "candidate.json").write_text(json.dumps(trial_to_dict(cand_res), indent=2) + "\n", encoding="utf-8")
 
-    scales = _parse_model_scales(args.model_scale)
-    print(format_comparison_text(candidate=cand_res, baseline=base_res, lam=args.lam, model_scales=scales))
+    print(format_comparison_text(candidate=cand_res, baseline=base_res))
     return 0
 
 
@@ -250,18 +229,16 @@ def build_parser() -> argparse.ArgumentParser:
     sp_cmp.add_argument("--candidate", required=True, help="Candidate harness X trial JSON")
     sp_cmp.add_argument("--baseline", required=True, help="Baseline harness Y trial JSON")
     sp_cmp.add_argument("--stateless", default=None, help="Optional stateless-control trial JSON")
-    sp_cmp.add_argument("--lam", type=float, default=0.1, help="Work-ratio weight lambda")
-    sp_cmp.add_argument(
-        "--model-scale",
-        action="append",
-        default=[],
-        help="Relative cost scale MODEL=SCALE required when comparing multi-model regimes",
-    )
     sp_cmp.set_defaults(func=_cmd_compare)
 
     sp_fr = sub.add_parser("frontier", help="List unmogged trials on the same episode")
     sp_fr.add_argument("trials", nargs="+", help="Saved trial JSON files for the same episode_id")
     sp_fr.set_defaults(func=_cmd_frontier)
+
+    sp_dec = sub.add_parser("decay", help="Fit 2D (Delta_s, Delta_tau) score decay across sweep trial JSON files")
+    sp_dec.add_argument("trials", nargs="+", help="Saved trial JSON files across a sweep")
+    sp_dec.add_argument("--tolerance", type=float, default=0.05, help="Loss tolerance for (s*, tau*) capacity")
+    sp_dec.set_defaults(func=_cmd_decay)
 
     sp_hp = sub.add_parser("run-hermes-pair", help="Run baseline vs candidate Hermes configuration on ledger repo chain")
     sp_hp.add_argument("--upstream", required=True, help="Upstream inference API base URL")
@@ -277,9 +254,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_hp.add_argument("--memory-provider", default=None, help="Candidate memory.provider value")
     sp_hp.add_argument("--context-engine", default=None, help="Candidate context.engine value")
     sp_hp.add_argument("--plugin-dir", action="append", default=[], help="Plugin directory staged into candidate HERMES_HOME")
-    sp_hp.add_argument("--model-scale", action="append", default=[], help="Relative scale MODEL=SCALE for multi-model regimes")
     sp_hp.add_argument("--out-dir", default=None, help="Directory to write baseline.json and candidate.json")
-    sp_hp.add_argument("--lam", type=float, default=0.1, help="Work-ratio weight lambda")
     sp_hp.set_defaults(func=_cmd_run_hermes_pair)
 
     return p

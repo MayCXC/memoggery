@@ -1,12 +1,12 @@
-"""Product-space causal work metering, dominance comparison, and physical-regime projections."""
+"""Product-space causal work metering and parameter-free dominance relations."""
 
 from __future__ import annotations
 
 import math
 import re
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Mapping, Sequence
 
-from .types import CallRecord, CausalWork, ModelWork, RegimeProjection
+from .types import CallRecord, CausalWork, ModelWork
 
 # Whitespace-attached word/symbol canonical tokenization matching BPE pre-tokenization scale.
 _TOKEN_RE = re.compile(r"\s*\w+|\s*[^\w\s]+", re.UNICODE)
@@ -42,7 +42,7 @@ def compare_capability_inputs(
     window_y: int,
     off_wire_y: Mapping[str, Any] | None,
 ) -> tuple[bool, bool]:
-    """Return ``(cap_le, cap_lt)`` for input spec ``Spec = (M, W_eff, off_wire)``."""
+    """Return ``(spec_le, spec_lt)`` for input spec ``Spec = (M, W_eff, off_wire)``."""
     ox = dict(off_wire_x or {})
     oy = dict(off_wire_y or {})
     off_le = (not ox) or (ox == oy)
@@ -50,9 +50,9 @@ def compare_capability_inputs(
 
     wx = effective_window(window_x)
     wy = effective_window(window_y)
-    cap_le = (mask_x <= mask_y) and (wx <= wy) and off_le
-    cap_lt = cap_le and ((mask_x < mask_y) or (wx < wy) or off_lt)
-    return cap_le, cap_lt
+    spec_le = (mask_x <= mask_y) and (wx <= wy) and off_le
+    spec_lt = spec_le and ((mask_x < mask_y) or (wx < wy) or off_lt)
+    return spec_le, spec_lt
 
 
 def compare_work_vectors(work_x: CausalWork, work_y: CausalWork) -> tuple[bool, bool]:
@@ -252,81 +252,3 @@ def strictly_pareto_dominates(
         out_x=candidate_score,
         out_y=baseline_score,
     )
-
-
-DEFAULT_REGIMES: dict[str, dict[str, float]] = {
-    "stateless": {"read": 1.0, "churn": 0.0, "reuse": 0.0, "output": 5.0},
-    "prefix_kv": {"read": 0.0, "churn": 1.0, "reuse": 0.1, "output": 5.0},
-    "write_kv": {"read": 0.0, "churn": 1.25, "reuse": 0.1, "output": 5.0},
-    "ssm_linear": {"read": 0.0, "churn": 1.0, "reuse": 0.0, "output": 2.0},
-}
-
-
-def model_regime_cost(work: ModelWork, weights: Mapping[str, float]) -> float:
-    """Evaluate single-model physical regime cost ``Phi_A(v_m)``."""
-    reuse_tokens = max(0, work.v_read - work.v_churn)
-    return (
-        weights.get("read", 0.0) * work.v_read
-        + weights.get("churn", 0.0) * work.v_churn
-        + weights.get("reuse", 0.0) * reuse_tokens
-        + weights.get("output", 0.0) * work.v_gen
-    )
-
-
-def project_regimes(
-    *,
-    candidate_score: float,
-    baseline_score: float,
-    candidate_work: CausalWork,
-    baseline_work: CausalWork,
-    lam: float = 0.1,
-    model_scales: Optional[Mapping[str, float]] = None,
-    regimes: Optional[Mapping[str, Mapping[str, float]]] = None,
-    off_wire_unaccounted: bool = False,
-) -> tuple[RegimeProjection, ...]:
-    """Compute symmetric scale-weighted work ratios ``sum_m s_m Phi_A(v_m(X)) / sum_m s_m Phi_A(v_m(Y))``."""
-    reg_map = regimes if regimes is not None else DEFAULT_REGIMES
-    all_models = sorted(candidate_work.models() | baseline_work.models())
-
-    scales: dict[str, float] = {}
-    if model_scales:
-        for k, v in model_scales.items():
-            fv = float(v)
-            if fv <= 0.0 or not math.isfinite(fv):
-                raise ValueError(f"model_scales[{k!r}] must be finite and > 0, got {v!r}")
-            scales[k] = fv
-    if len(all_models) == 1 and all_models[0] not in scales:
-        scales[all_models[0]] = 1.0
-
-    uncalibrated = tuple(m for m in all_models if m not in scales)
-    score_diff = candidate_score - baseline_score
-
-    out: list[RegimeProjection] = []
-    for name, weights in reg_map.items():
-        if uncalibrated or off_wire_unaccounted:
-            out.append(
-                RegimeProjection(
-                    regime=name,
-                    baseline_cost=None,
-                    candidate_cost=None,
-                    ratio=None,
-                    net_gain=None,
-                    uncalibrated_models=uncalibrated,
-                )
-            )
-            continue
-        b_cost = sum(scales[m] * model_regime_cost(baseline_work.work_for(m), weights) for m in all_models)
-        c_cost = sum(scales[m] * model_regime_cost(candidate_work.work_for(m), weights) for m in all_models)
-        ratio = (c_cost / b_cost) if b_cost > 0 else (1.0 if c_cost == 0 else math.inf)
-        net_gain = score_diff - lam * (ratio - 1.0) if math.isfinite(ratio) else -math.inf
-        out.append(
-            RegimeProjection(
-                regime=name,
-                baseline_cost=b_cost,
-                candidate_cost=c_cost,
-                ratio=ratio,
-                net_gain=net_gain,
-                uncalibrated_models=(),
-            )
-        )
-    return tuple(out)
