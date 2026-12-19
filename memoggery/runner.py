@@ -1,4 +1,4 @@
-"""2D episode runner, function-variance lattice comparison, and score-decay estimation."""
+"""2D episode runner, harness comparison, lattice frontier, and score-decay estimation."""
 
 from __future__ import annotations
 
@@ -49,9 +49,8 @@ def run_trial(
 ) -> TrialResult:
     """Execute one 2D ``X[0..S-1][0..T_s-1]`` episode through ``WireMeteringProxy``.
 
-    Exogenous coordinate ``delta_tok_exo`` integrates only the episode's exogenous turn prompts
-    (invariant across harnesses and window ceilings), while all harness-generated tokens and
-    auxiliary calls remain strictly on the contravariant causal work vector ``v(H)``.
+    Exogenous coordinate ``delta_tok_exo`` counts episode turn prompt tokens only, while
+    harness-generated tokens and calls are tracked on ``work``.
     """
     ep = workload.episode
     workspace_dir = workload.prepare_workspace()
@@ -147,11 +146,10 @@ def _verify_wire_model_mask(trial: TrialResult) -> None:
 
 
 def memogs(candidate: TrialResult, baseline: TrialResult) -> bool:
-    """True iff ``candidate`` strictly extends ``baseline`` on identical ``episode_id``.
+    """True iff ``candidate`` memogs ``baseline`` on identical ``episode_id``.
 
-    Exact contravariant-input / covariant-output function variance:
-      ``Cap(X) <= Cap(Y)`` and ``score(X) >= score(Y)`` with at least one strict,
-    where ``Cap(H) = (model_mask(H), W_eff(H), off_wire(H))`` and ``W_eff(0) = +inf``.
+    ``Spec(X) <= Spec(Y)`` and ``score(X) >= score(Y)`` with at least one strict,
+    where ``Spec(H) = (model_mask(H), W_eff(H), off_wire(H))`` and ``W_eff(0) = +inf``.
     """
     if candidate.episode_id != baseline.episode_id:
         raise ValueError(

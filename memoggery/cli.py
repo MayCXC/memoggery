@@ -236,7 +236,7 @@ def _cmd_run_hermes_pair(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="memog", description="Function-variance evaluation and comparison of memory harnesses")
+    p = argparse.ArgumentParser(prog="memog", description="Evaluate and compare agent memory harnesses")
     sub = p.add_subparsers(dest="command", required=True)
 
     sp_proxy = sub.add_parser("proxy", help="Run local wire-metering, model-mask, and window-ceiling proxy")
@@ -246,7 +246,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_proxy.add_argument("--out", default=None, help="Optional JSON path for CausalWork summary on exit")
     sp_proxy.set_defaults(func=_cmd_proxy)
 
-    sp_cmp = sub.add_parser("compare", help="Compare two saved trial JSON files under (M, W) -> score variance")
+    sp_cmp = sub.add_parser("compare", help="Compare two saved trial JSON files on the same episode")
     sp_cmp.add_argument("--candidate", required=True, help="Candidate harness X trial JSON")
     sp_cmp.add_argument("--baseline", required=True, help="Baseline harness Y trial JSON")
     sp_cmp.add_argument("--stateless", default=None, help="Optional stateless-control trial JSON")
@@ -259,7 +259,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sp_cmp.set_defaults(func=_cmd_compare)
 
-    sp_fr = sub.add_parser("frontier", help="List unmogged trials on the (M, W) -> score lattice")
+    sp_fr = sub.add_parser("frontier", help="List unmogged trials on the same episode")
     sp_fr.add_argument("trials", nargs="+", help="Saved trial JSON files for the same episode_id")
     sp_fr.set_defaults(func=_cmd_frontier)
 

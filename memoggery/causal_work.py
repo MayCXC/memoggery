@@ -1,4 +1,4 @@
-"""Product-space causal work metering, variance subtyping, and physical-regime projections."""
+"""Product-space causal work metering, dominance comparison, and physical-regime projections."""
 
 from __future__ import annotations
 
@@ -42,7 +42,7 @@ def compare_capability_inputs(
     window_y: int,
     off_wire_y: Mapping[str, Any] | None,
 ) -> tuple[bool, bool]:
-    """Return ``(cap_le, cap_lt)`` for contravariant capability spec ``Cap = (M, W_eff, off_wire)``."""
+    """Return ``(cap_le, cap_lt)`` for input spec ``Spec = (M, W_eff, off_wire)``."""
     ox = dict(off_wire_x or {})
     oy = dict(off_wire_y or {})
     off_le = (not ox) or (ox == oy)
@@ -77,7 +77,7 @@ def is_strict_subtype(
     out_x: float,
     out_y: float,
 ) -> bool:
-    """Exact function-variance strict subtyping: ``In(X) <= In(Y)``, ``Out(X) >= Out(Y)``, >=1 strict."""
+    """True iff ``In(X) <= In(Y)``, ``Out(X) >= Out(Y)``, and at least one inequality is strict."""
     return in_le and (out_x >= out_y) and ((out_x > out_y) or in_lt)
 
 
@@ -234,7 +234,7 @@ def strictly_pareto_dominates(
     candidate_off_wire: Mapping[str, Any] | None = None,
     baseline_off_wire: Mapping[str, Any] | None = None,
 ) -> bool:
-    """Strict function-variance dominance at full resource spec ``(M, W_eff, off_wire, v) -> score``."""
+    """True iff ``(M, W_eff, off_wire, v)`` of ``X`` is ``<=`` ``Y`` and ``score(X) >= score(Y)`` (>=1 strict)."""
     mx = candidate_mask if candidate_mask is not None else candidate_work.models()
     my = baseline_mask if baseline_mask is not None else baseline_work.models()
     cap_le, cap_lt = compare_capability_inputs(

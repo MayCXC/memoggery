@@ -1,4 +1,4 @@
-"""memoggery — function-variance evaluation and comparison of agent memory harnesses."""
+"""memoggery — evaluation and comparison of agent memory harnesses."""
 
 from .causal_work import (
     DEFAULT_REGIMES,

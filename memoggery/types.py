@@ -158,7 +158,7 @@ class CheckpointOutcome:
 
 @dataclass(frozen=True)
 class TrialResult:
-    """Outcome of running one harness on one ``EpisodeSpec`` under contravariant spec ``(M, W, off_wire)``."""
+    """Outcome of running one harness on one ``EpisodeSpec`` under input spec ``(M, W, off_wire)``."""
 
     harness_id: str
     model_mask: tuple[str, ...]
@@ -206,7 +206,7 @@ class RegimeProjection:
 
 @dataclass(frozen=True)
 class ComparisonResult:
-    """Function-variance comparison of harness ``X`` (candidate) against ``Y`` (baseline) on identical ``episode_id``."""
+    """Comparison of harness ``X`` (candidate) against ``Y`` (baseline) on identical ``episode_id``."""
 
     candidate_id: str  # harness X
     baseline_id: str   # harness Y
