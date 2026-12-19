@@ -34,9 +34,10 @@ from memoggery import (
     lattice_frontier,
     memogs,
     run_trial,
-    strictly_pareto_dominates,
+    strictly_subtypes,
+    subtypes,
 )
-from memoggery.cli import format_comparison_text, trial_from_dict, trial_to_dict
+from memoggery.cli import format_comparison_text, resolve_harness, trial_from_dict, trial_to_dict
 
 
 def _make_openai_response(text: str, *, prompt_tokens: int = 10, completion_tokens: int = 5) -> dict[str, Any]:
@@ -118,8 +119,8 @@ def test_function_variance_lattice_models_windows_and_saturation_ties() -> None:
     assert memogs(t_a_high, t_ab_mid) is True
     cmp_sub = compare_harnesses(candidate=t_a_high, baseline=t_ab_mid)
     assert cmp_sub.verdict == "candidate_memogs"
-    assert cmp_sub.candidate_cap_le_baseline is True
-    assert cmp_sub.baseline_cap_le_candidate is False
+    assert cmp_sub.candidate_subtypes_baseline is True
+    assert cmp_sub.baseline_subtypes_candidate is False
 
     # 3. Superset {A, B} beating subset {A}: incomparable
     assert memogs(t_ab_top, t_a_high) is False
@@ -174,33 +175,49 @@ def test_partitioned_prefix_tracker_isolates_models() -> None:
     assert tracker.observe("model-A", p2) == (len(p1), len(p1))
 
 
-def test_product_space_pareto_dominance() -> None:
-    base_work = aggregate_causal_work(
-        [
-            CallRecord(0, 0, 0, "m1", "gen", 1000, 0, 0, 100),
-            CallRecord(1, 0, 1, "m1", "gen", 1500, 200, 200, 100),
-        ]
+def test_product_space_pareto_dominance_and_partial_order_axioms() -> None:
+    base_calls = (
+        CallRecord(0, 0, 0, "m1", "gen", 1000, 0, 0, 100),
+        CallRecord(1, 0, 1, "m1", "gen", 1500, 200, 200, 100),
     )
-    cand_work = aggregate_causal_work(
-        [
-            CallRecord(0, 0, 0, "m1", "gen", 1000, 0, 0, 100),
-            CallRecord(1, 0, 1, "m1", "gen", 1500, 1000, 1000, 100),
-        ]
+    cand_calls = (
+        CallRecord(0, 0, 0, "m1", "gen", 1000, 0, 0, 100),
+        CallRecord(1, 0, 1, "m1", "gen", 1500, 1000, 1000, 100),
     )
-    assert strictly_pareto_dominates(0.90, 0.50, cand_work, base_work, candidate_mask=frozenset({"m1"}), baseline_mask=frozenset({"m1"}), candidate_window=8192, baseline_window=8192) is True
-    assert strictly_pareto_dominates(1.0, 1.0, cand_work, base_work, candidate_mask=frozenset({"m1"}), baseline_mask=frozenset({"m1"}), candidate_window=8192, baseline_window=8192) is True
-    assert strictly_pareto_dominates(0.90, 0.50, cand_work, base_work, candidate_mask=frozenset({"m1"}), baseline_mask=frozenset({"m1"}), candidate_window=16384, baseline_window=8192) is False
-    assert strictly_pareto_dominates(0.90, 0.50, cand_work, base_work, candidate_mask=frozenset({"m1", "m2"}), baseline_mask=frozenset({"m1"})) is False
-    assert strictly_pareto_dominates(0.90, 0.50, cand_work, base_work, candidate_off_wire={"sft": 100}) is False
+    extra_calls = (
+        CallRecord(0, 0, 0, "m1", "gen", 1000, 0, 0, 80),
+        CallRecord(1, 0, 1, "m2", "gen", 400, 0, 0, 40),
+    )
+    t_base = _synthetic_trial(harness_id="y", model_mask={"m1"}, window=8192, score=0.50, calls=base_calls)
+    t_cand = _synthetic_trial(harness_id="x", model_mask={"m1"}, window=8192, score=0.90, calls=cand_calls)
+    t_tie_low_work = _synthetic_trial(harness_id="x_tie", model_mask={"m1"}, window=8192, score=1.0, calls=cand_calls)
+    t_tie_hi_work = _synthetic_trial(harness_id="y_tie", model_mask={"m1"}, window=8192, score=1.0, calls=base_calls)
+    t_wide = _synthetic_trial(harness_id="wide", model_mask={"m1"}, window=16384, score=0.90, calls=cand_calls)
+    t_off = _synthetic_trial(harness_id="off", model_mask={"m1"}, window=8192, score=0.90, calls=cand_calls, off_wire_compute={"sft": 100})
+    t_extra = _synthetic_trial(harness_id="extra", model_mask={"m1", "m2"}, window=8192, score=0.95, calls=extra_calls)
 
-    extra_work = aggregate_causal_work(
-        [
-            CallRecord(0, 0, 0, "m1", "gen", 1000, 0, 0, 80),
-            CallRecord(1, 0, 1, "m2", "gen", 400, 0, 0, 40),
-        ]
-    )
-    assert extra_work.v_read < base_work.v_read
-    assert strictly_pareto_dominates(0.95, 0.50, extra_work, base_work) is False
+    # Reflexivity: X <: X, never X < X
+    assert subtypes(t_base, t_base, include_work=True) is True
+    assert strictly_subtypes(t_base, t_base, include_work=True) is False
+    # Strict work-inclusive subtyping (both higher score and equal-score lower churn)
+    assert strictly_subtypes(t_cand, t_base, include_work=True) is True
+    assert strictly_subtypes(t_tie_low_work, t_tie_hi_work, include_work=True) is True
+    # Larger window, off-wire compute, or extra model m2 all fail work-inclusive subtyping
+    assert strictly_subtypes(t_wide, t_base, include_work=True) is False
+    assert strictly_subtypes(t_off, t_base, include_work=True) is False
+    assert t_extra.work.v_read < t_base.work.v_read
+    assert strictly_subtypes(t_extra, t_base, include_work=True) is False
+    # Transitivity: t_cand <: t_base <: t_worse => t_cand <: t_worse
+    t_worse = _synthetic_trial(harness_id="z", model_mask={"m1", "m2"}, window=16384, score=0.40, calls=base_calls)
+    assert subtypes(t_cand, t_base, include_work=True) and subtypes(t_base, t_worse, include_work=True)
+    assert strictly_subtypes(t_cand, t_worse, include_work=True) is True
+
+
+def test_generic_cli_harness_resolver() -> None:
+    st = resolve_harness("stateless", harness_id="st0", model_id="m1")
+    assert isinstance(st, StatelessControlHarness) and st.model_mask == frozenset({"m1"})
+    hm = resolve_harness("hermes", harness_id="h0", model_id="m1", extra_models=("m2",))
+    assert isinstance(hm, HermesHarness) and hm.model_mask == frozenset({"m1", "m2"})
 
 
 def test_wire_proxy_enforces_model_mask_per_model_tries_embed_and_ceiling() -> None:

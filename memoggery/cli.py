@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import importlib
 import json
 import signal
 import sys
@@ -12,7 +13,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from .causal_work import effective_window
-from .harness import HermesHarness
+from .harness import Harness, HermesHarness, StatelessControlHarness
 from .proxy import WireMeteringProxy
 from .runner import compare_harnesses, estimate_decay_surface, lattice_frontier, run_trial
 from .types import CallRecord, CausalWork, CheckpointOutcome, ModelWork, TrialResult
@@ -59,6 +60,67 @@ def _fmt_opt_float(val: float | None, *, signed: bool = True) -> str:
     if val is None:
         return "n/a"
     return f"{val:+.4f}" if signed else f"{val:.4f}"
+
+
+def _parse_kv_options(items: Sequence[str] | None) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for item in items or ():
+        if "=" not in item:
+            raise ValueError(f"Expected KEY=VALUE for --harness-opt, got {item!r}")
+        k, raw = item.split("=", 1)
+        key = k.strip()
+        val: Any = raw.strip()
+        try:
+            val = json.loads(val)
+        except Exception:
+            pass
+        if key in out:
+            existing = out[key]
+            out[key] = [*existing, val] if isinstance(existing, list) else [existing, val]
+        else:
+            out[key] = val
+    return out
+
+
+def resolve_harness(
+    spec: str,
+    *,
+    harness_id: str,
+    model_id: str,
+    extra_models: Sequence[str] = (),
+    options: dict[str, Any] | None = None,
+) -> Harness:
+    """Instantiate a built-in harness adapter (``stateless``, ``hermes``) or ``module:factory`` callable."""
+    opts = dict(options or {})
+    if spec == "stateless":
+        return StatelessControlHarness(
+            harness_id=harness_id,
+            model_id=model_id,
+            **opts,
+        )
+    if spec == "hermes":
+        raw_plugins = opts.pop("plugin_dir", ())
+        if isinstance(raw_plugins, (str, Path)):
+            plugin_dirs = (Path(raw_plugins),)
+        else:
+            plugin_dirs = tuple(Path(p) for p in raw_plugins)
+        return HermesHarness(
+            harness_id=harness_id,
+            model_id=model_id,
+            extra_models=extra_models,
+            plugin_dirs=plugin_dirs,
+            **opts,
+        )
+    if ":" in spec:
+        mod_name, attr_name = spec.split(":", 1)
+        factory = getattr(importlib.import_module(mod_name), attr_name)
+        return factory(
+            harness_id=harness_id,
+            model_id=model_id,
+            extra_models=tuple(extra_models),
+            **opts,
+        )
+    raise ValueError(f"Unknown harness spec {spec!r}; use 'stateless', 'hermes', or 'module:factory'")
 
 
 def format_comparison_text(
@@ -109,6 +171,36 @@ def format_comparison_text(
         )
 
     return "\n".join(lines)
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    if args.workload == "ledger_chain":
+        workload = build_ledger_repo_chain(
+            window_ceiling_tokens=args.window,
+            distractor_sessions=args.distractors,
+        )
+    else:
+        raise ValueError(f"Unknown workload {args.workload!r}; supported: ledger_chain")
+
+    opts = _parse_kv_options(args.harness_opt)
+    harness = resolve_harness(
+        args.harness,
+        harness_id=args.harness_id or args.harness,
+        model_id=args.model,
+        extra_models=args.extra_model or (),
+        options=opts,
+    )
+    result = run_trial(harness=harness, workload=workload, upstream_url=args.upstream)
+    payload = json.dumps(trial_to_dict(result), indent=2) + "\n"
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(payload, encoding="utf-8")
+    print(
+        f"memog run | {result.harness_id} | episode={result.episode_id} | "
+        f"score={result.score:.4f} | mask={_fmt_mask(result.model_mask)} | W={_fmt_w(result.window_ceiling_tokens)}"
+    )
+    return 0
 
 
 def _cmd_proxy(args: argparse.Namespace) -> int:
@@ -179,51 +271,22 @@ def _cmd_decay(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_run_hermes_pair(args: argparse.Namespace) -> int:
-    workload = build_ledger_repo_chain(
-        window_ceiling_tokens=args.window,
-        distractor_sessions=args.distractors,
-    )
-    baseline = HermesHarness(
-        harness_id=args.baseline_id,
-        model_id=args.model,
-        extra_models=args.baseline_extra_model or (),
-        hermes_bin=args.hermes_bin,
-        provider=args.provider,
-    )
-    candidate = HermesHarness(
-        harness_id=args.candidate_id,
-        model_id=args.model,
-        extra_models=args.candidate_extra_model or (),
-        hermes_bin=args.hermes_bin,
-        provider=args.provider,
-        memory_provider=args.memory_provider,
-        context_engine=args.context_engine,
-        plugin_dirs=tuple(Path(p) for p in (args.plugin_dir or ())),
-    )
-    base_res = run_trial(harness=baseline, workload=workload, upstream_url=args.upstream)
-    cand_res = run_trial(harness=candidate, workload=workload, upstream_url=args.upstream)
-
-    if args.out_dir:
-        out_dir = Path(args.out_dir)
-        out_dir.mkdir(parents=True, exist_ok=True)
-        (out_dir / "baseline.json").write_text(json.dumps(trial_to_dict(base_res), indent=2) + "\n", encoding="utf-8")
-        (out_dir / "candidate.json").write_text(json.dumps(trial_to_dict(cand_res), indent=2) + "\n", encoding="utf-8")
-
-    print(format_comparison_text(candidate=cand_res, baseline=base_res))
-    return 0
-
-
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="memog", description="Evaluate and compare agent memory harnesses")
     sub = p.add_subparsers(dest="command", required=True)
 
-    sp_proxy = sub.add_parser("proxy", help="Run local wire-metering, model-mask, and window-ceiling proxy")
-    sp_proxy.add_argument("--upstream", required=True, help="Upstream inference API base URL")
-    sp_proxy.add_argument("--window", type=int, default=8192, help="Enforced active context ceiling W (0 = unbounded)")
-    sp_proxy.add_argument("--allow-model", action="append", default=[], help="Model ID permitted in model mask")
-    sp_proxy.add_argument("--out", default=None, help="Optional JSON path for CausalWork summary on exit")
-    sp_proxy.set_defaults(func=_cmd_proxy)
+    sp_run = sub.add_parser("run", help="Run one harness on a workload and save a trial JSON")
+    sp_run.add_argument("--harness", required=True, help="Adapter name ('stateless', 'hermes') or 'module:factory'")
+    sp_run.add_argument("--harness-id", default=None, help="Label recorded in the trial JSON")
+    sp_run.add_argument("--harness-opt", action="append", default=[], help="Adapter option KEY=VALUE (repeatable)")
+    sp_run.add_argument("--upstream", required=True, help="Upstream inference API base URL")
+    sp_run.add_argument("--model", required=True, help="Primary model ID")
+    sp_run.add_argument("--extra-model", action="append", default=[], help="Additional model ID in model_mask")
+    sp_run.add_argument("--workload", default="ledger_chain", help="Workload name (default: ledger_chain)")
+    sp_run.add_argument("--window", type=int, default=8192, help="Enforced active context ceiling W (0 = unbounded)")
+    sp_run.add_argument("--distractors", type=int, default=1, help="Intermediate reset sessions")
+    sp_run.add_argument("--out", default=None, help="Output path for trial JSON")
+    sp_run.set_defaults(func=_cmd_run)
 
     sp_cmp = sub.add_parser("compare", help="Compare two saved trial JSON files on the same episode")
     sp_cmp.add_argument("--candidate", required=True, help="Candidate harness X trial JSON")
@@ -240,22 +303,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp_dec.add_argument("--tolerance", type=float, default=0.05, help="Loss tolerance for (s*, tau*) capacity")
     sp_dec.set_defaults(func=_cmd_decay)
 
-    sp_hp = sub.add_parser("run-hermes-pair", help="Run baseline vs candidate Hermes configuration on ledger repo chain")
-    sp_hp.add_argument("--upstream", required=True, help="Upstream inference API base URL")
-    sp_hp.add_argument("--model", required=True, help="Primary model ID")
-    sp_hp.add_argument("--provider", default="custom", help="Hermes provider slug (default: custom)")
-    sp_hp.add_argument("--hermes-bin", default="hermes", help="Path to hermes CLI binary")
-    sp_hp.add_argument("--window", type=int, default=8192, help="Enforced active context ceiling W")
-    sp_hp.add_argument("--distractors", type=int, default=1, help="Intermediate reset sessions")
-    sp_hp.add_argument("--baseline-id", default="harness_y", help="Label for baseline harness Y")
-    sp_hp.add_argument("--candidate-id", default="harness_x", help="Label for candidate harness X")
-    sp_hp.add_argument("--baseline-extra-model", action="append", default=[], help="Extra model in baseline mask")
-    sp_hp.add_argument("--candidate-extra-model", action="append", default=[], help="Extra model in candidate mask")
-    sp_hp.add_argument("--memory-provider", default=None, help="Candidate memory.provider value")
-    sp_hp.add_argument("--context-engine", default=None, help="Candidate context.engine value")
-    sp_hp.add_argument("--plugin-dir", action="append", default=[], help="Plugin directory staged into candidate HERMES_HOME")
-    sp_hp.add_argument("--out-dir", default=None, help="Directory to write baseline.json and candidate.json")
-    sp_hp.set_defaults(func=_cmd_run_hermes_pair)
+    sp_proxy = sub.add_parser("proxy", help="Run local wire-metering, model-mask, and window-ceiling proxy")
+    sp_proxy.add_argument("--upstream", required=True, help="Upstream inference API base URL")
+    sp_proxy.add_argument("--window", type=int, default=8192, help="Enforced active context ceiling W (0 = unbounded)")
+    sp_proxy.add_argument("--allow-model", action="append", default=[], help="Model ID permitted in model mask")
+    sp_proxy.add_argument("--out", default=None, help="Optional JSON path for CausalWork summary on exit")
+    sp_proxy.set_defaults(func=_cmd_proxy)
 
     return p
 

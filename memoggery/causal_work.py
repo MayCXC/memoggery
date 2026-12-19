@@ -1,4 +1,14 @@
-"""Product-space causal work metering and parameter-free dominance relations."""
+"""Product-space causal work metering and function-variance subtyping order.
+
+Every harness trial is a map ``H : In -> Out`` ordered contravariantly on demanded inputs
+``In`` and covariantly on delivered score ``Out``:
+
+    X <: Y   iff   In(X) <= In(Y)  and  Out(X) >= Out(Y)
+    X <  Y   iff   X <: Y  and  not (Y <: X)
+
+where ``In`` is either capability inputs ``(M, W_eff, C_off)`` (giving ``memogs``) or
+work-inclusive inputs ``(M, W_eff, C_off, oplus_m v_m)`` (giving work-level Pareto dominance).
+"""
 
 from __future__ import annotations
 
@@ -6,7 +16,7 @@ import math
 import re
 from typing import Any, Mapping, Sequence
 
-from .types import CallRecord, CausalWork, ModelWork
+from .types import CallRecord, CausalWork, ModelWork, TrialResult
 
 # Whitespace-attached word/symbol canonical tokenization matching BPE pre-tokenization scale.
 _TOKEN_RE = re.compile(r"\s*\w+|\s*[^\w\s]+", re.UNICODE)
@@ -29,11 +39,11 @@ def longest_common_prefix_len(a: Sequence[str], b: Sequence[str]) -> int:
 
 
 def effective_window(window_ceiling_tokens: int) -> float:
-    """Map ``W`` onto ``(0, +inf]`` where ``0`` (unbounded) is ``+inf`` (largest window demand)."""
+    """Map ``W`` onto ``(0, +inf]`` where ``0`` (unbounded) is ``+inf``."""
     return math.inf if int(window_ceiling_tokens) <= 0 else float(int(window_ceiling_tokens))
 
 
-def compare_capability_inputs(
+def spec_le(
     *,
     mask_x: frozenset[str],
     window_x: int,
@@ -41,44 +51,45 @@ def compare_capability_inputs(
     mask_y: frozenset[str],
     window_y: int,
     off_wire_y: Mapping[str, Any] | None,
-) -> tuple[bool, bool]:
-    """Return ``(spec_le, spec_lt)`` for input spec ``Spec = (M, W_eff, off_wire)``."""
+) -> bool:
+    """Contravariant input order ``(M, W_eff, C_off)``: ``M_x <= M_y``, ``W_x <= W_y``, ``C_x <= C_y``.
+
+    ``C_off`` uses the flat pointed poset (``{} <= c`` for all ``c``, and ``a <= b`` iff ``a == b``).
+    """
     ox = dict(off_wire_x or {})
     oy = dict(off_wire_y or {})
     off_le = (not ox) or (ox == oy)
-    off_lt = (not ox) and bool(oy)
-
-    wx = effective_window(window_x)
-    wy = effective_window(window_y)
-    spec_le = (mask_x <= mask_y) and (wx <= wy) and off_le
-    spec_lt = spec_le and ((mask_x < mask_y) or (wx < wy) or off_lt)
-    return spec_le, spec_lt
+    return (mask_x <= mask_y) and (effective_window(window_x) <= effective_window(window_y)) and off_le
 
 
-def compare_work_vectors(work_x: CausalWork, work_y: CausalWork) -> tuple[bool, bool]:
-    """Return ``(v_le, v_lt)`` over the product space ``oplus_m R^4_{>=0}``."""
-    all_models = work_x.models() | work_y.models()
-    strict_any = False
-    for m in all_models:
+def work_le(work_x: CausalWork, work_y: CausalWork) -> bool:
+    """Product-space work order ``v_m(X) <= v_m(Y)`` componentwise for every model ``m``."""
+    for m in work_x.models() | work_y.models():
         xm = work_x.work_for(m).component_tuple()
         ym = work_y.work_for(m).component_tuple()
-        for x, y in zip(xm, ym):
-            if x > y:
-                return False, False
-            if x < y:
-                strict_any = True
-    return True, strict_any
+        if any(x > y for x, y in zip(xm, ym)):
+            return False
+    return True
 
 
-def is_strict_subtype(
-    *,
-    in_le: bool,
-    in_lt: bool,
-    out_x: float,
-    out_y: float,
-) -> bool:
-    """True iff ``In(X) <= In(Y)``, ``Out(X) >= Out(Y)``, and at least one inequality is strict."""
-    return in_le and (out_x >= out_y) and ((out_x > out_y) or in_lt)
+def subtypes(x: TrialResult, y: TrialResult, *, include_work: bool = False) -> bool:
+    """Function-variance subtyping preorder ``X <: Y`` (contravariant in ``In``, covariant in ``score``)."""
+    in_le = spec_le(
+        mask_x=x.mask_set,
+        window_x=x.window_ceiling_tokens,
+        off_wire_x=x.off_wire_compute,
+        mask_y=y.mask_set,
+        window_y=y.window_ceiling_tokens,
+        off_wire_y=y.off_wire_compute,
+    )
+    if include_work:
+        in_le = in_le and work_le(x.work, y.work)
+    return in_le and (x.score >= y.score)
+
+
+def strictly_subtypes(x: TrialResult, y: TrialResult, *, include_work: bool = False) -> bool:
+    """Strict function-variance order ``X < Y`` defined as ``X <: Y and not (Y <: X)``."""
+    return subtypes(x, y, include_work=include_work) and not subtypes(y, x, include_work=include_work)
 
 
 class PrefixTrieTracker:
@@ -218,37 +229,4 @@ def aggregate_causal_work(calls: Sequence[CallRecord]) -> CausalWork:
         mask_rejections=tot_mrej,
         prefix_reuse_ratio=tot_reuse,
         provider_usage_totals=usage_totals,
-    )
-
-
-def strictly_pareto_dominates(
-    candidate_score: float,
-    baseline_score: float,
-    candidate_work: CausalWork,
-    baseline_work: CausalWork,
-    *,
-    candidate_mask: frozenset[str] | None = None,
-    baseline_mask: frozenset[str] | None = None,
-    candidate_window: int = 0,
-    baseline_window: int = 0,
-    candidate_off_wire: Mapping[str, Any] | None = None,
-    baseline_off_wire: Mapping[str, Any] | None = None,
-) -> bool:
-    """True iff ``(M, W_eff, off_wire, v)`` of ``X`` is ``<=`` ``Y`` and ``score(X) >= score(Y)`` (>=1 strict)."""
-    mx = candidate_mask if candidate_mask is not None else candidate_work.models()
-    my = baseline_mask if baseline_mask is not None else baseline_work.models()
-    cap_le, cap_lt = compare_capability_inputs(
-        mask_x=mx,
-        window_x=candidate_window,
-        off_wire_x=candidate_off_wire,
-        mask_y=my,
-        window_y=baseline_window,
-        off_wire_y=baseline_off_wire,
-    )
-    v_le, v_lt = compare_work_vectors(candidate_work, baseline_work)
-    return is_strict_subtype(
-        in_le=(cap_le and v_le),
-        in_lt=(cap_le and v_le and (cap_lt or v_lt)),
-        out_x=candidate_score,
-        out_y=baseline_score,
     )

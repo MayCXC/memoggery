@@ -158,7 +158,7 @@ class CheckpointOutcome:
 
 @dataclass(frozen=True)
 class TrialResult:
-    """Outcome of running one harness on one ``EpisodeSpec`` under input spec ``(M, W, off_wire)``."""
+    """One evaluated harness map ``H : (M, W_eff, C_off) -> score`` on an ``EpisodeSpec``."""
 
     harness_id: str
     model_mask: tuple[str, ...]
@@ -194,7 +194,7 @@ class TrialResult:
 
 @dataclass(frozen=True)
 class ComparisonResult:
-    """Comparison of harness ``X`` (candidate) against ``Y`` (baseline) on identical ``episode_id``."""
+    """Hom-order comparison of ``X : In -> score`` against ``Y : In -> score`` on the same episode."""
 
     candidate_id: str  # harness X
     baseline_id: str   # harness Y
@@ -208,24 +208,20 @@ class ComparisonResult:
     baseline_score: float
     stateless_score: Optional[float]
     score_diff: float  # score(X) - score(Y)
-    candidate_cap_le_baseline: bool  # Spec(X) <= Spec(Y)
-    baseline_cap_le_candidate: bool  # Spec(Y) <= Spec(X)
-    candidate_memogs_baseline: bool  # X memogs Y
-    baseline_memogs_candidate: bool  # Y memogs X
+    candidate_subtypes_baseline: bool  # X <: Y
+    baseline_subtypes_candidate: bool  # Y <: X
+    candidate_memogs_baseline: bool    # X < Y  (X <: Y and not Y <: X)
+    baseline_memogs_candidate: bool    # Y < X  (Y <: X and not X <: Y)
     verdict: str  # "candidate_memogs" | "baseline_memogs" | "tie" | "incomparable"
-    memory_lift: Optional[float]  # score(X) - score(stateless) when Spec(X) <= Spec(stateless)
+    memory_lift: Optional[float]  # score(X) - score(stateless) when In(X) <= In(stateless)
     by_model_ratios: Mapping[str, Mapping[str, float]]
-    strict_pareto_dominates: bool  # (Spec(X), v(X)) <= (Spec(Y), v(Y)) and score(X) >= score(Y), >=1 strict
+    strict_pareto_dominates: bool  # X < Y at work-inclusive input (M, W_eff, C_off, v)
     off_wire_unaccounted: bool = False
 
 
 @dataclass(frozen=True)
 class DecaySurface:
-    """Identifiable 2D score-decay fit over ``(log2(1 + Delta_s), log2(1 + Delta_tau))``.
-
-    Any slope or interaction term whose axis is not identified by the observed checkpoint grid
-    is ``None`` rather than estimated from a rank-deficient matrix.
-    """
+    """Identifiable 2D score-decay fit over ``(log2(1 + Delta_s), log2(1 + Delta_tau))``."""
 
     harness_id: str
     n_points: int

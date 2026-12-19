@@ -1,4 +1,4 @@
-"""2D episode runner, harness comparison, lattice frontier, and sweep decay estimation."""
+"""2D episode runner, hom-order harness comparison, lattice frontier, and sweep decay estimation."""
 
 from __future__ import annotations
 
@@ -7,10 +7,10 @@ from typing import Any, Iterable, Mapping, Optional, Sequence
 
 from .causal_work import (
     canonical_tokenize,
-    compare_capability_inputs,
     effective_window,
-    is_strict_subtype,
-    strictly_pareto_dominates,
+    spec_le,
+    strictly_subtypes,
+    subtypes,
 )
 from .harness import Harness
 from .proxy import LocalUpstreamHandler, WireMeteringProxy
@@ -46,11 +46,7 @@ def run_trial(
     enforce_mask: bool = True,
     off_wire_compute: Optional[Mapping[str, Any]] = None,
 ) -> TrialResult:
-    """Execute one 2D ``X[0..S-1][0..T_s-1]`` episode through ``WireMeteringProxy``.
-
-    Exogenous coordinate ``delta_tok_exo`` counts episode turn prompt tokens only, while
-    harness-generated tokens and calls are tracked on ``work``.
-    """
+    """Execute one 2D ``X[0..S-1][0..T_s-1]`` episode through ``WireMeteringProxy``."""
     ep = workload.episode
     workspace_dir = workload.prepare_workspace()
     checkpoints: list[CheckpointOutcome] = []
@@ -145,31 +141,14 @@ def _verify_wire_model_mask(trial: TrialResult) -> None:
 
 
 def memogs(candidate: TrialResult, baseline: TrialResult) -> bool:
-    """True iff ``candidate`` memogs ``baseline`` on identical ``episode_id``.
-
-    ``Spec(X) <= Spec(Y)`` and ``score(X) >= score(Y)`` with at least one strict,
-    where ``Spec(H) = (model_mask(H), W_eff(H), off_wire(H))`` and ``W_eff(0) = +inf``.
-    """
+    """True iff ``candidate < baseline`` under ``(M, W_eff, C_off) -> score`` function variance."""
     if candidate.episode_id != baseline.episode_id:
         raise ValueError(
             f"Comparison requires identical episode_id: {candidate.episode_id!r} != {baseline.episode_id!r}"
         )
     _verify_wire_model_mask(candidate)
     _verify_wire_model_mask(baseline)
-    cap_le, cap_lt = compare_capability_inputs(
-        mask_x=candidate.mask_set,
-        window_x=candidate.window_ceiling_tokens,
-        off_wire_x=candidate.off_wire_compute,
-        mask_y=baseline.mask_set,
-        window_y=baseline.window_ceiling_tokens,
-        off_wire_y=baseline.off_wire_compute,
-    )
-    return is_strict_subtype(
-        in_le=cap_le,
-        in_lt=cap_lt,
-        out_x=candidate.score,
-        out_y=baseline.score,
-    )
+    return strictly_subtypes(candidate, baseline, include_work=False)
 
 
 def best_score_for_mask(
@@ -200,7 +179,7 @@ def best_score_for_mask(
 
 
 def lattice_frontier(trials: Sequence[TrialResult]) -> tuple[TrialResult, ...]:
-    """Return all unmogged trials on the same ``episode_id``."""
+    """Return all maximal (unmogged) trials under ``<`` on the same ``episode_id``."""
     if not trials:
         return ()
     ep_id = trials[0].episode_id
@@ -210,10 +189,7 @@ def lattice_frontier(trials: Sequence[TrialResult]) -> tuple[TrialResult, ...]:
         _verify_wire_model_mask(t)
     out: list[TrialResult] = []
     for i, t in enumerate(trials):
-        dominated = any(
-            (j != i) and memogs(other, t)
-            for j, other in enumerate(trials)
-        )
+        dominated = any((j != i) and memogs(other, t) for j, other in enumerate(trials))
         if not dominated:
             out.append(t)
     return tuple(out)
@@ -225,7 +201,7 @@ def compare_harnesses(
     baseline: TrialResult,
     stateless: Optional[TrialResult] = None,
 ) -> ComparisonResult:
-    """Compare harness ``candidate`` (X) against ``baseline`` (Y) on identical ``episode_id``."""
+    """Compare harness ``X`` (candidate) against ``Y`` (baseline) under the hom-order ``X <: Y``."""
     if candidate.episode_id != baseline.episode_id:
         raise ValueError(
             f"Comparison requires identical episode_id: {candidate.episode_id!r} != {baseline.episode_id!r}"
@@ -238,51 +214,31 @@ def compare_harnesses(
             raise ValueError("stateless trial must match episode_id")
         _verify_wire_model_mask(stateless)
 
-    x_s = candidate.score
-    y_s = baseline.score
-    st_s = stateless.score if stateless is not None else None
-    diff = x_s - y_s
-
-    x_cap_le_y, x_cap_lt_y = compare_capability_inputs(
-        mask_x=candidate.mask_set,
-        window_x=candidate.window_ceiling_tokens,
-        off_wire_x=candidate.off_wire_compute,
-        mask_y=baseline.mask_set,
-        window_y=baseline.window_ceiling_tokens,
-        off_wire_y=baseline.off_wire_compute,
-    )
-    y_cap_le_x, y_cap_lt_x = compare_capability_inputs(
-        mask_x=baseline.mask_set,
-        window_x=baseline.window_ceiling_tokens,
-        off_wire_x=baseline.off_wire_compute,
-        mask_y=candidate.mask_set,
-        window_y=candidate.window_ceiling_tokens,
-        off_wire_y=candidate.off_wire_compute,
-    )
-    x_mog_y = is_strict_subtype(in_le=x_cap_le_y, in_lt=x_cap_lt_y, out_x=x_s, out_y=y_s)
-    y_mog_x = is_strict_subtype(in_le=y_cap_le_x, in_lt=y_cap_lt_x, out_x=y_s, out_y=x_s)
+    x_sub_y = subtypes(candidate, baseline, include_work=False)
+    y_sub_x = subtypes(baseline, candidate, include_work=False)
+    x_mog_y = x_sub_y and not y_sub_x
+    y_mog_x = y_sub_x and not x_sub_y
 
     if x_mog_y:
         verdict = "candidate_memogs"
     elif y_mog_x:
         verdict = "baseline_memogs"
-    elif x_cap_le_y and y_cap_le_x and diff == 0.0:
+    elif x_sub_y and y_sub_x:
         verdict = "tie"
     else:
         verdict = "incomparable"
 
     mem_lift: Optional[float] = None
-    if stateless is not None and st_s is not None:
-        cand_le_st, _ = compare_capability_inputs(
+    if stateless is not None:
+        if spec_le(
             mask_x=candidate.mask_set,
             window_x=candidate.window_ceiling_tokens,
             off_wire_x=candidate.off_wire_compute,
             mask_y=stateless.mask_set,
             window_y=stateless.window_ceiling_tokens,
             off_wire_y=stateless.off_wire_compute,
-        )
-        if cand_le_st:
-            mem_lift = x_s - st_s
+        ):
+            mem_lift = candidate.score - stateless.score
 
     def _ratio(num: int, den: int) -> float:
         if den == 0:
@@ -303,20 +259,6 @@ def compare_harnesses(
             "M": _ratio(xm.call_count, ym.call_count),
         }
 
-    off_wire_unaccounted = bool(candidate.off_wire_compute or baseline.off_wire_compute)
-    pareto = strictly_pareto_dominates(
-        x_s,
-        y_s,
-        candidate.work,
-        baseline.work,
-        candidate_mask=candidate.mask_set,
-        baseline_mask=baseline.mask_set,
-        candidate_window=candidate.window_ceiling_tokens,
-        baseline_window=baseline.window_ceiling_tokens,
-        candidate_off_wire=candidate.off_wire_compute,
-        baseline_off_wire=baseline.off_wire_compute,
-    )
-
     return ComparisonResult(
         candidate_id=candidate.harness_id,
         baseline_id=baseline.harness_id,
@@ -326,19 +268,19 @@ def compare_harnesses(
         baseline_window=baseline.window_ceiling_tokens,
         episode_id=baseline.episode_id,
         workload=baseline.workload,
-        candidate_score=x_s,
-        baseline_score=y_s,
-        stateless_score=st_s,
-        score_diff=diff,
-        candidate_cap_le_baseline=x_cap_le_y,
-        baseline_cap_le_candidate=y_cap_le_x,
+        candidate_score=candidate.score,
+        baseline_score=baseline.score,
+        stateless_score=stateless.score if stateless is not None else None,
+        score_diff=candidate.score - baseline.score,
+        candidate_subtypes_baseline=x_sub_y,
+        baseline_subtypes_candidate=y_sub_x,
         candidate_memogs_baseline=x_mog_y,
         baseline_memogs_candidate=y_mog_x,
         verdict=verdict,
         memory_lift=mem_lift,
         by_model_ratios=by_model_ratios,
-        strict_pareto_dominates=pareto,
-        off_wire_unaccounted=off_wire_unaccounted,
+        strict_pareto_dominates=strictly_subtypes(candidate, baseline, include_work=True),
+        off_wire_unaccounted=bool(candidate.off_wire_compute or baseline.off_wire_compute),
     )
 
 
@@ -348,11 +290,7 @@ def estimate_decay_surface(
     checkpoints: Sequence[CheckpointOutcome],
     tolerance: float = 0.05,
 ) -> DecaySurface:
-    """Fit identifiable terms of ``score(u, v) = b0 + b1*u + b2*v + b3*u*v`` over a multi-point sweep.
-
-    Uses exact full-rank normal equations (zero ridge regularization): only basis terms whose
-    design submatrix is full rank are fitted; unidentified slopes/interactions return ``None``.
-    """
+    """Fit identifiable terms of ``score(u, v) = b0 + b1*u + b2*v + b3*u*v`` over a multi-point sweep."""
     if not checkpoints:
         return DecaySurface(
             harness_id=harness_id,
@@ -378,7 +316,6 @@ def estimate_decay_surface(
     distinct_v = len({round(v, 12) for _, v, _ in pts})
     distinct_uv = len({(round(u, 12), round(v, 12)) for u, v, _ in pts})
 
-    # Choose the maximal identifiable model hierarchy: full bilinear -> additive -> 1D -> constant.
     candidates_cols: list[tuple[int, ...]] = []
     if distinct_u >= 2 and distinct_v >= 2 and distinct_uv >= 4:
         candidates_cols.append((0, 1, 2, 3))
