@@ -4,13 +4,10 @@ Compare agent memory harnesses on identical episodes.
 
 ## Order
 
-On a fixed episode $E$, a trial is ordered in $\mathrm{In}^{\mathrm{op}} \times [0, 1]$, where capability inputs are the model access mask $M$ (ordered by $\subseteq$) and active context ceiling $W_{\mathrm{eff}}$ (ordered by $\le$, with $W = 0 \mapsto +\infty$), metered work is $(\bigoplus_m v_m, \mathrm{host})$ with $\mathrm{host} = (C_{\mathrm{compute}}, B_{\mathrm{mem}})$, and $[0, 1]$ is the verified score on $E$.
+On a fixed episode $E$, a trial is ordered in $\mathrm{In}^{\mathrm{op}} \times [0, 1]$, where $\mathrm{In} = (M, W_{\mathrm{eff}}, \bigoplus_m v_m, \mathrm{host})$ combines the model access mask $M$ (ordered by $\subseteq$), active context ceiling $W_{\mathrm{eff}}$ (ordered by $\le$, with $W = 0 \mapsto +\infty$), per-model wire work $\bigoplus_m v_m$, and local host compute/memory $\mathrm{host} = (C_{\mathrm{compute}}, B_{\mathrm{mem}})$, and $[0, 1]$ is the verified score on $E$:
 
 $$
-\begin{aligned}
-X \text{ memogs } Y &\iff X > Y \text{ in } (M, W_{\mathrm{eff}})^{\mathrm{op}} \times [0, 1] \\
-X \text{ dominates } Y &\iff X > Y \text{ in } \left(M, W_{\mathrm{eff}}, \bigoplus_m v_m, \mathrm{host}\right)^{\mathrm{op}} \times [0, 1]
-\end{aligned}
+X \text{ memogs } Y \iff X > Y \text{ in } \left(M, W_{\mathrm{eff}}, \bigoplus_m v_m, \mathrm{host}\right)^{\mathrm{op}} \times [0, 1]
 $$
 
 The frontier on $E$ is the set of maximal trials under this order, and memory lift is $\mathrm{score}(X) - \mathrm{score}(\mathrm{stateless})$ whenever $(M(X), W_{\mathrm{eff}}(X)) \le (M(\mathrm{stateless}), W_{\mathrm{eff}}(\mathrm{stateless}))$.
