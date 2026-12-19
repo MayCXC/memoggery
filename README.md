@@ -40,7 +40,7 @@ $$
 \mathrm{score}(\Delta s, \Delta\tau) = s_0 + g_s \log_2(1+\Delta s) + g_\tau \log_2(1+\Delta\tau) + c \log_2(1+\Delta s)\log_2(1+\Delta\tau)
 $$
 
-returning `None` (`n/a`) for any unvaried axis, alongside capacity boundaries $(s^*, \tau^*)$.
+returning `None` (n/a) for any unvaried axis, alongside capacity boundaries $`(s^*, \tau^*)`$.
 
 ## Install and CLI
 
