@@ -50,11 +50,6 @@ pytest -q
 ```
 
 ```bash
-pip install -e ".[dev]"
-pytest -q
-```
-
-```bash
 memog run --harness stateless --upstream https://api.example.com --model MODEL --window 8192 --out trial_a.json
 memog run --harness pkg.mod:make_harness --harness-opt key=value --upstream https://api.example.com --model MODEL --window 8192 --out trial_b.json
 memog compare --candidate trial_b.json --baseline trial_a.json [--stateless stateless.json]
