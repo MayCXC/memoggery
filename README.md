@@ -47,3 +47,18 @@ returning `None` (`n/a`) for any unvaried axis, alongside capacity boundaries $(
 ```bash
 pip install -e ".[dev]"
 pytest -q
+```
+
+```bash
+pip install -e ".[dev]"
+pytest -q
+```
+
+```bash
+memog run --harness stateless --upstream https://api.example.com --model MODEL --window 8192 --out trial_a.json
+memog run --harness pkg.mod:make_harness --harness-opt key=value --upstream https://api.example.com --model MODEL --window 8192 --out trial_b.json
+memog compare --candidate trial_b.json --baseline trial_a.json [--stateless stateless.json]
+memog frontier trial_a.json trial_b.json trial_c.json
+memog decay sweep_d0.json sweep_d1.json sweep_d2.json sweep_d4.json
+memog proxy --upstream https://api.example.com --window 8192
+```
